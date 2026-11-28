@@ -20,6 +20,18 @@ poll_interval = 2.0
 models_cache = "/var/lib/bc250-gateway/models.json"
 monitor_interval = 15.0
 
+# Certains modèles de raisonnement rangent leur réponse dans `reasoning_content`
+# quand le template active la pensée. La passerelle peut poser la valeur par
+# défaut pour ces ID. Un client qui envoie déjà le champ garde toujours la main.
+[reasoning_defaults]
+chat_template_disable = [
+  "Qwen3.5-9B-Q4_K_M",
+  "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M",
+  "Ternary-Bonsai-2.5-27B-Q2_0",
+  "ccore-web-coder-Q4_K_M",
+]
+reasoning_effort_disable = ["Olala-v1.0-mini-7A1B-q5_k_m"]
+
 # Serveur speech-to-speech (WebSocket Realtime), sur la même carte mais un
 # autre port. Sans cette section, /v1/realtime refuse les connexions.
 [speech]

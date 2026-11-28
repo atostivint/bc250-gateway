@@ -76,6 +76,11 @@ class Config:
     poll_interval: float = 2.0
     models_cache: str = "/var/lib/bc250-gateway/models.json"
 
+    # Raisonnement des modèles qui le font par défaut. Un client qui envoie
+    # déjà le champ garde toujours la main. Voir apply_reasoning_defaults().
+    reasoning_chat_template_disable: set[str] = field(default_factory=set)
+    reasoning_effort_disable: set[str] = field(default_factory=set)
+
     wake_command: list[str] = field(default_factory=list)
     wake_command_timeout: float = 60.0
     # Nombre d'échecs de réveil CONSÉCUTIFS avant d'oser couper la prise.
@@ -125,6 +130,10 @@ class Config:
         c.poll_interval = float(b.get("poll_interval", c.poll_interval))
         c.models_cache = b.get("models_cache", c.models_cache)
 
+        r = raw.get("reasoning_defaults", {})
+        c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))
+        c.reasoning_effort_disable = set(r.get("reasoning_effort_disable", []))
+
         sp = raw.get("speech", {})
         c.speech_url = str(sp.get("base_url", c.speech_url) or "").rstrip("/")
         if c.speech_url.startswith("http://"):
@@ -153,6 +162,34 @@ class Config:
         c.keepawake_file = k.get("flag_file", c.keepawake_file)
         c.monitor_interval = float(b.get("monitor_interval", c.monitor_interval))
         return c
+
+
+def apply_reasoning_defaults(cfg: Config, path: str, payload: Any) -> bool:
+    """Inject a model-specific reasoning default into a chat-completions body.
+
+    Explicit client fields always win. Returns True when the body changed so the
+    caller can re-serialize it before forwarding.
+    """
+    if path != "v1/chat/completions" or not isinstance(payload, dict):
+        return False
+    model = payload.get("model")
+    if not isinstance(model, str):
+        return False
+    changed = False
+    if model in cfg.reasoning_chat_template_disable:
+        ctk = payload.get("chat_template_kwargs")
+        if ctk is None:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            changed = True
+        elif isinstance(ctk, dict) and "enable_thinking" not in ctk:
+            ctk["enable_thinking"] = False
+            changed = True
+    if model in cfg.reasoning_effort_disable and "reasoning_effort" not in payload:
+        payload["reasoning_effort"] = "disabled"
+        changed = True
+    if changed:
+        LOG.info("reasoning default injected for model %s", model)
+    return changed
 
 
 # --------------------------------------------------------------------------- #
@@ -724,6 +761,13 @@ def build_app(gw: Gateway) -> FastAPI:
                 status_code=404,
                 headers={"x-bc250-state": gw.state},
             )
+
+        # Certains modèles rangent leur réponse dans `reasoning_content` quand
+        # le template active la réflexion. Poser la valeur par défaut ici évite
+        # que chaque client connaisse la particularité du modèle, tout en
+        # laissant un client explicite garder son choix.
+        if apply_reasoning_defaults(gw.cfg, path, payload):
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
         # Real traffic resets the idle clock. /v1/models deliberately does not.
         # It is refreshed again when the response ends, and on every streamed

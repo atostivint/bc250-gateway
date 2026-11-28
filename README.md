@@ -101,7 +101,17 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[shutdown] pre_sleep_command` | argv that returns non-zero if the machine is **in use** |
 | `[shutdown] idle_timeout` | seconds without a real request before sleeping (default 1800) |
 | `[wake] cycle_after_failures` | consecutive failed wakes before cutting power (default 2) |
-| `[gateway] api_key` | if set, every path requires `Authorization: Bearer …` |
+| `[gateway] api_key` | if set, every path requires `Authorization: Bearer <key>` |
+| `[reasoning_defaults] chat_template_disable` | model IDs where the gateway injects `chat_template_kwargs.enable_thinking = false` |
+| `[reasoning_defaults] reasoning_effort_disable` | model IDs where it injects `reasoning_effort = "disabled"` |
+
+Reasoning models put their draft in `reasoning_content` and the final answer in
+`content`. With a small `max_tokens`, the draft can consume the whole budget and
+leave `content` empty. The two `[reasoning_defaults]` lists let the gateway set
+the sensible default per model, so clients do not have to know each model's
+template. A field explicitly sent by a client is never overwritten: it can
+always ask for reasoning back. Only `/v1/chat/completions` is rewritten; other
+endpoints and their bodies pass through untouched.
 
 `bc250-plug` is a small example power command for Home Assistant (webhook or REST
 token), kept free of credentials: read them from the environment.
