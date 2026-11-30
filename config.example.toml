@@ -5,6 +5,31 @@
 # Service/Ingress décide qui l'atteint.
 listen = "0.0.0.0"
 port = 8100
+# Clé unique héritée (optionnelle). Préférer [[gateway.clients]] pour distinguer
+# les clients haute/basse priorité.
+api_key = ""
+
+[[gateway.clients]]
+key = "sk-background-a-remplacer"
+name = "background"               # client de fond : indexation, résumés, boucle
+priority = "low"                  # low | high
+
+[[gateway.clients]]
+key = "sk-interactive-a-remplacer"
+name = "interactive"
+priority = "high"
+
+[queue]
+# Requêtes réellement envoyées au backend en même temps. 0 = OFF (défaut) :
+# tout part en parallèle. Au-delà, la passerelle tient la file avec priorité
+# stricte high > low.
+backend_slots = 0
+low_slots = 1
+park_timeout = 120.0
+low_can_wake = true
+# Modèles traités en basse priorité même sans en-tête X-BC250-Priority: low
+# (sauf si le client envoie explicitement X-BC250-Priority: high).
+low_models = []
 
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
@@ -36,44 +61,44 @@ reasoning_effort_disable = ["Olala-v1.0-mini-7A1B-q5_k_m"]
 # autre port. Sans cette section, /v1/realtime refuse les connexions.
 [speech]
 base_url = "ws://10.0.0.10:8765"
+# Cycle de vie à la demande (optionnel) : démarre le service vocal uniquement sur
+# /v1/realtime, l'arrête après inactivité ou avant de charger un gros modèle.
+start_command = []
+stop_command = []
+command_timeout = 30.0
+idle_timeout = 300.0
+stop_for_models = []
 
 [wake]
 # argv, sans shell. Sur cette carte la prise EST le bouton power : elle démarre
 # dès que le 12 V arrive, et n'a aucune alimentation de veille pour du WoL.
 command = ["/usr/local/bin/bc250-plug", "on"]
 timeout = 60.0
-# Nombre d'échecs de réveil consécutifs avant de couper/rallumer la prise. À 1,
-# une simple erreur d'adresse power-cycle une machine peut-être saine : c'est ce
-# qui a failli arriver le 07/11 quand la carte est passée de .29 à .240.
+# Nombre d'échecs de réveil consécutifs avant de couper/rallumer la prise.
 cycle_after_failures = 2
+# Contrôle post-réveil non bloquant (ex. vérifier le split UMA 512 Mo).
+post_wake_check_command = []
+post_wake_check_timeout = 15.0
 
 [shutdown]
 enabled = true
 idle_timeout = 1800.0      # 30 min sans requête réelle (les /v1/models ne comptent pas)
+# Plafonds adaptatifs optionnels (0 = désactivé) :
+low_idle_timeout = 0.0     # délai réduit si seul du trafic basse priorité a tourné
+night_idle_timeout = 0.0   # délai réduit dans la fenêtre night_hours [début, fin]
+# night_hours = [0, 7]
 min_uptime = 300.0         # jamais d'extinction dans les 5 premières minutes
-# Garde d'occupation : sortie non nulle = on n'éteint pas, on repart pour une
-# fenêtre complète. Deux conditions : personne sur le bureau graphique (session
-# Class=user Type=x11|wayland — pas le greeter GDM, pas une session SSH, qui
-# resterait ouverte des heures et bloquerait l'extinction pour rien) et pas de
-# drapeau keep-awake.
 pre_sleep_command = ["ssh", "-i", "/var/lib/bc250-gateway/keys/id_ed25519",
                     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
                     "-o", "ConnectTimeout=10", "poweroff@10.0.0.10",
                     "busy=0; for s in $(loginctl list-sessions --no-legend | cut -d\" \" -f1); do t=$(loginctl show-session $s -p Type --value 2>/dev/null); c=$(loginctl show-session $s -p Class --value 2>/dev/null); [ \"$c\" = user ] && { [ \"$t\" = x11 ] || [ \"$t\" = wayland ]; } && busy=1; done; [ \"$busy\" = 0 ] && [ ! -e /var/lib/bc250/keep-awake ]"]
 pre_sleep_timeout = 20.0
-# Arrêt propre d'abord, coupure de la prise ensuite : couper le 12 V d'un OS
-# vivant est un arrachement à froid du SSD.
 poweroff_command = ["ssh", "-i", "/var/lib/bc250-gateway/keys/id_ed25519",
                     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
                     "-o", "ConnectTimeout=10", "poweroff@10.0.0.10",
                     "sudo -n systemctl poweroff"]
 plug_off_command = ["/usr/local/bin/bc250-plug", "off"]
 down_timeout = 120.0
-# Délai entre « le backend ne répond plus » et la coupure de la prise. /health
-# et même le ping disparaissent bien avant la fin de l'arrêt (mesuré : 5 s après
-# l'ordre), alors que le noyau n'a pas encore vidé ni démonté les systèmes de
-# fichiers. 90 s couvrent le délai que systemd s'accorde pour arrêter un montage.
-# Fail-safe : si la carte répond de nouveau pendant l'attente, on ne coupe pas.
 plug_off_grace = 90.0
 cycle_delay = 8.0
 

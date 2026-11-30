@@ -102,6 +102,12 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[shutdown] idle_timeout` | seconds without a real request before sleeping (default 1800) |
 | `[wake] cycle_after_failures` | consecutive failed wakes before cutting power (default 2) |
 | `[gateway] api_key` | if set, every path requires `Authorization: Bearer <key>` |
+| `[[gateway.clients]]` | per-client keys with `name` and `priority` (`"high"` \| `"low"`) |
+| `[queue] backend_slots` | admission queue concurrency limit (`0` disables queueing) |
+| `[queue] low_models` | model IDs treated as `"low"` priority unless `X-BC250-Priority: high` is sent |
+| `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
+| `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
+| `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
 | `[reasoning_defaults] chat_template_disable` | model IDs where the gateway injects `chat_template_kwargs.enable_thinking = false` |
 | `[reasoning_defaults] reasoning_effort_disable` | model IDs where it injects `reasoning_effort = "disabled"` |
 
@@ -127,9 +133,16 @@ owner because it sees the real traffic.
 | `POST /v1/chat/completions`, `/v1/completions`, … | proxied, streaming preserved |
 | `GET /v1/models` | served live when awake, from cache when asleep |
 | `GET /health` | gateway liveness (not the backend's) |
-| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time |
-| `POST /admin/wake` / `POST /admin/sleep` | manual control |
+| `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, UMA check) |
+| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue |
+| `POST /admin/wake` / `POST /admin/sleep` | manual control (`POST /admin/wake?model=<id>` also prewarms the model) |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
+
+Request headers supported on `/v1/*`:
+
+- `X-BC250-No-Wake: 1` — return `503` immediately if the node is not `ready` (for cloud fallback).
+- `X-BC250-Priority: low|high` — downgrade to `low`, or override `[queue] low_models` for an interactive client.
+- Responses include `X-BC250-State` (`ready` | `woken`) and `X-BC250-Wake-Ms`.
 
 ## Deploying on Kubernetes
 
