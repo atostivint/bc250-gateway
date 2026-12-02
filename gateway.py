@@ -44,6 +44,8 @@ from websockets.exceptions import ConnectionClosed
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from batch_api import BatchManager, install as install_batch_api
+
 LOG = logging.getLogger("bc250-gateway")
 
 HOP_HEADERS = {
@@ -218,6 +220,9 @@ class Config:
     wake_timeout: float = 180.0
     poll_interval: float = 2.0
     models_cache: str = "/var/lib/bc250-gateway/models.json"
+    # Batch API OpenAI-compatible (POST /v1/files, /v1/batches). Opt-in.
+    batch_enabled: bool = False
+    batch_state_dir: str = ""
 
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
@@ -301,6 +306,10 @@ class Config:
         c.wake_timeout = float(b.get("wake_timeout", c.wake_timeout))
         c.poll_interval = float(b.get("poll_interval", c.poll_interval))
         c.models_cache = b.get("models_cache", c.models_cache)
+
+        ba = raw.get("batch", {})
+        c.batch_enabled = bool(ba.get("enabled", c.batch_enabled))
+        c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))
@@ -1459,6 +1468,14 @@ def build_app(gw: Gateway) -> FastAPI:
             gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
             gw.active_requests = max(0, gw.active_requests - 1)
 
+    if cfg.batch_enabled:
+        batch_dir = Path(cfg.batch_state_dir) if cfg.batch_state_dir \
+            else Path(cfg.models_cache).parent / "batch"
+        manager = BatchManager(batch_dir, gw, cfg, caller, apply_reasoning_defaults)
+        install_batch_api(app, manager)
+        app.state.batch_manager = manager
+        LOG.info("batch API enabled, state in %s", batch_dir)
+
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def proxy(path: str, request: Request) -> Response:
         client = caller(request)
@@ -1854,6 +1871,9 @@ def main() -> int:
     @app.on_event("startup")
     async def _startup() -> None:
         app.state.monitor = asyncio.create_task(gw.monitor_loop())
+        manager = getattr(app.state, "batch_manager", None)
+        if manager is not None:
+            await manager.start()
         if await gw.healthy():
             gw.state = "ready"
             gw.ready_since = time.monotonic()
