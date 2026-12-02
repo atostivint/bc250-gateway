@@ -69,6 +69,8 @@ class FakeGW:
 
 class FakeCfg:
     backend_url = "http://backend:8080"
+    batch_adapter_wait_s = 0.05
+    batch_adapter_max_group = 2
 
 
 def build(tmp_path):
@@ -116,6 +118,17 @@ def test_batch_lifecycle(tmp_path) -> None:
     assert gw.sched.ticket.released is True
     assert gw.requests == 1
     assert gw._client.calls[0]["url"] == "http://backend:8080/v1/chat/completions"
+
+
+def test_transparent_adapter_groups_requests(tmp_path) -> None:
+    app, gw, _manager = build(tmp_path)
+    c = TestClient(app)
+    r = c.post("/batch/v1/chat/completions",
+               json={"model": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL",
+                     "messages": [{"role": "user", "content": "bonjour"}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["choices"][0]["message"]["content"] == "OK"
+    assert gw.requests == 1
 
 
 def test_rejects_bad_purpose_and_url(tmp_path) -> None:

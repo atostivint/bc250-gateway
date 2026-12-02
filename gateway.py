@@ -223,6 +223,8 @@ class Config:
     # Batch API OpenAI-compatible (POST /v1/files, /v1/batches). Opt-in.
     batch_enabled: bool = False
     batch_state_dir: str = ""
+    batch_adapter_wait_s: float = 0.5
+    batch_adapter_max_group: int = 16
 
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
@@ -310,6 +312,8 @@ class Config:
         ba = raw.get("batch", {})
         c.batch_enabled = bool(ba.get("enabled", c.batch_enabled))
         c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
+        c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
+        c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))

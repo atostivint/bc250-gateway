@@ -54,6 +54,12 @@ class BatchManager:
         self.auth_fn = auth_fn
         self.reasoning_fn = reasoning_fn
         self.tasks: set[asyncio.Task] = set()
+        # Transparent adapter: groups individual /batch/v1/chat/completions
+        # calls into one gateway batch. Kept small and short-lived.
+        self.wait_s = float(getattr(cfg, "batch_adapter_wait_s", 0.5))
+        self.max_group = int(getattr(cfg, "batch_adapter_max_group", 16))
+        self.pending: list[tuple[dict[str, Any], asyncio.Future]] = []
+        self._pending_lock = asyncio.Lock()
 
     # -- persistence -------------------------------------------------------- #
     def _file_path(self, file_id: str) -> Path:
@@ -236,6 +242,67 @@ class BatchManager:
         LOG.info("batch %s completed: %s", batch_id, meta["request_counts"])
 
 
+    async def chat_via_batch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        """Queue one chat request and return its individual response."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        async with self._pending_lock:
+            self.pending.append((body, fut))
+            should_flush = len(self.pending) >= self.max_group
+        if should_flush:
+            asyncio.create_task(self._flush_group())
+        else:
+            asyncio.create_task(self._flush_after_delay())
+        status, payload, headers = await fut
+        return status, payload, headers
+
+    async def _flush_after_delay(self) -> None:
+        await asyncio.sleep(self.wait_s)
+        await self._flush_group()
+
+    async def _flush_group(self) -> None:
+        async with self._pending_lock:
+            if not self.pending:
+                return
+            group = self.pending[:self.max_group]
+            self.pending = self.pending[self.max_group:]
+        lines = []
+        for i, (body, _fut) in enumerate(group):
+            lines.append(json.dumps({"custom_id": f"adapter_{i}", "method": "POST",
+                                     "url": "/v1/chat/completions", "body": body},
+                                    ensure_ascii=False))
+        try:
+            fmeta = self.create_file("adapter.jsonl", "batch", ("\n".join(lines) + "\n").encode())
+            bmeta = self.create_batch(fmeta["id"], "/v1/chat/completions", "24h")
+            deadline = time.monotonic() + 300
+            while True:
+                meta = self._load_batch(bmeta["id"]) or bmeta
+                if meta["status"] in ("completed", "failed"):
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError("batch adapter deadline")
+                await asyncio.sleep(0.2)
+            if meta["status"] != "completed" or not meta.get("output_file_id"):
+                raise RuntimeError(f"batch failed: {meta['status']}")
+            rows = {}
+            for line in self._file_path(meta["output_file_id"]).read_text().splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                rows[row["custom_id"]] = row
+            for i, (_body, fut) in enumerate(group):
+                row = rows.get(f"adapter_{i}")
+                if row is None:
+                    fut.set_result((502, {"error": {"message": "missing batch result"}}, {}))
+                    continue
+                resp = row.get("response", {})
+                fut.set_result((resp.get("status_code", 500), resp.get("body", {}), {}))
+        except Exception as exc:
+            for _body, fut in group:
+                if not fut.done():
+                    fut.set_result((502, {"error": {"message": str(exc)[:300]}}, {}))
+
+
 def httpx_timeout() -> Any:
     # imported lazily so tests can run without an installed httpx in the path
     import httpx
@@ -257,6 +324,23 @@ def install(app: FastAPI, manager: BatchManager) -> None:
             return JSONResponse({"error": {"message": str(exc), "type": "invalid_request_error"}},
                                 status_code=400)
         return JSONResponse(meta)
+
+    @app.post("/batch/v1/chat/completions")
+    async def batched_chat(request: Request) -> Response:
+        if manager.auth_fn(request) is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        allowed, retry_s, _reason = await manager.gw.check_low_admission()
+        if not allowed:
+            return JSONResponse({"error": {"message": "low-priority deferred",
+                                           "type": "off_peak_deferred",
+                                           "retry_after_s": retry_s}},
+                                status_code=503, headers={"retry-after": str(retry_s)})
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
+        status, payload, headers = await manager.chat_via_batch(body)
+        return JSONResponse(payload, status_code=status, headers=headers)
 
     @app.get("/v1/files/{file_id}")
     async def get_file(file_id: str, request: Request) -> Response:
