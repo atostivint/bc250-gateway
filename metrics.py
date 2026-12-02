@@ -1,0 +1,84 @@
+"""Prometheus text exposition rendering for bc250-gateway."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+
+def _render_metrics(gw: Any) -> str:
+    now = time.monotonic()
+    off_peak_active, _off_peak_source = gw.off_peak_now()
+    idle_for = (
+        max(0.0, now - max(gw.last_real_request, gw.ready_since))
+        if gw.state == "ready"
+        else 0.0
+    )
+    lines = [
+        "# HELP bc250_gateway_state Current backend state (1 for active state).",
+        "# TYPE bc250_gateway_state gauge",
+    ]
+    for st in ("asleep", "waking", "ready", "sleeping"):
+        lines.append(f'bc250_gateway_state{{state="{st}"}} {1 if gw.state == st else 0}')
+    lines.extend([
+        "# HELP bc250_gateway_wakes_total Total cold/warm wakes completed.",
+        "# TYPE bc250_gateway_wakes_total counter",
+        f"bc250_gateway_wakes_total {gw.wakes}",
+        "# HELP bc250_gateway_sleeps_total Total graceful shutdowns completed.",
+        "# TYPE bc250_gateway_sleeps_total counter",
+        f"bc250_gateway_sleeps_total {gw.sleeps}",
+        "# HELP bc250_gateway_wake_failures_total Consecutive wake failures.",
+        "# TYPE bc250_gateway_wake_failures_total gauge",
+        f"bc250_gateway_wake_failures_total {gw.consecutive_wake_failures}",
+        "# HELP bc250_gateway_unknown_model_rejects_total Requests rejected for unknown model without waking.",
+        "# TYPE bc250_gateway_unknown_model_rejects_total counter",
+        f"bc250_gateway_unknown_model_rejects_total {gw.unknown_model_rejects}",
+        "# HELP bc250_gateway_no_wake_rejects_total Requests rejected due to X-BC250-No-Wake.",
+        "# TYPE bc250_gateway_no_wake_rejects_total counter",
+        f"bc250_gateway_no_wake_rejects_total {gw.no_wake_rejects}",
+        "# HELP bc250_gateway_last_wake_duration_seconds Duration of the most recent wake in seconds.",
+        "# TYPE bc250_gateway_last_wake_duration_seconds gauge",
+        f"bc250_gateway_last_wake_duration_seconds {gw.last_wake_duration_s}",
+        "# HELP bc250_gateway_active_requests Requests currently in flight or parked.",
+        "# TYPE bc250_gateway_active_requests gauge",
+        f"bc250_gateway_active_requests {gw.active_requests}",
+        "# HELP bc250_gateway_active_speech_sessions Active Realtime WebSocket sessions.",
+        "# TYPE bc250_gateway_active_speech_sessions gauge",
+        f"bc250_gateway_active_speech_sessions {gw.active_speech_sessions}",
+        "# HELP bc250_gateway_speech_running Whether on-demand speech service was started.",
+        "# TYPE bc250_gateway_speech_running gauge",
+        f"bc250_gateway_speech_running {1 if gw.speech_running else 0}",
+        "# HELP bc250_gateway_keep_awake Whether keep-awake is active.",
+        "# TYPE bc250_gateway_keep_awake gauge",
+        f"bc250_gateway_keep_awake {1 if gw.keep_awake() else 0}",
+        "# HELP bc250_gateway_idle_seconds Seconds since last real request while ready.",
+        "# TYPE bc250_gateway_idle_seconds gauge",
+        f"bc250_gateway_idle_seconds {idle_for:.1f}",
+        "# HELP bc250_gateway_uma_warning Whether the latest post-wake check failed.",
+        "# TYPE bc250_gateway_uma_warning gauge",
+        f"bc250_gateway_uma_warning {1 if gw.post_wake_warning else 0}",
+        "# HELP bc250_gateway_requests_total Proxied requests admitted by priority.",
+        "# TYPE bc250_gateway_requests_total counter",
+        f'bc250_gateway_requests_total{{priority="high"}} {gw.requests_by_priority["high"]}',
+        f'bc250_gateway_requests_total{{priority="low"}} {gw.requests_by_priority["low"]}',
+        "# HELP bc250_gateway_low_deferred_rejects_total Low-priority requests deferred "
+        "by off-peak or batch scheduling.",
+        "# TYPE bc250_gateway_low_deferred_rejects_total counter",
+        f"bc250_gateway_low_deferred_rejects_total {gw.low_deferred_rejects}",
+        "# HELP bc250_gateway_off_peak Whether low-priority work is allowed right now.",
+        "# TYPE bc250_gateway_off_peak gauge",
+        f"bc250_gateway_off_peak {1 if off_peak_active else 0}",
+    ])
+    if gw.sched.enabled:
+        snap = gw.sched.snapshot()
+        lines.extend([
+            "# HELP bc250_gateway_queue_waiting Requests waiting in admission queue.",
+            "# TYPE bc250_gateway_queue_waiting gauge",
+            f'bc250_gateway_queue_waiting{{priority="high"}} {snap["waiting_high"]}',
+            f'bc250_gateway_queue_waiting{{priority="low"}} {snap["waiting_low"]}',
+            "# HELP bc250_gateway_queue_in_flight Requests holding an admission slot.",
+            "# TYPE bc250_gateway_queue_in_flight gauge",
+            f'bc250_gateway_queue_in_flight{{priority="high"}} {snap["running_high"]}',
+            f'bc250_gateway_queue_in_flight{{priority="low"}} {snap["running_low"]}',
+        ])
+    return "\n".join(lines) + "\n"
