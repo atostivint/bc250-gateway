@@ -27,6 +27,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install -r /app/requirements.txt
 
 COPY gateway.py /app/gateway.py
+COPY batch_api.py /app/batch_api.py
 COPY bc250-plug /usr/local/bin/bc250-plug
 RUN chmod 0755 /usr/local/bin/bc250-plug /app/gateway.py
 
