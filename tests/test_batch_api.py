@@ -164,3 +164,112 @@ def test_batches_are_serialized(tmp_path) -> None:
             time.sleep(0.05)
         assert all(manager._load_batch(i)["status"] == "completed" for i in ids)
         assert gw._client.max_active == 1
+
+
+def test_reasoning_fn_receives_normalized_path_and_active_requests(tmp_path) -> None:
+    from config import Config, apply_reasoning_defaults
+
+    cfg = Config(reasoning_chat_template_disable={"qwen"})
+    gw = FakeGW()
+    gw.active_requests = 0
+    seen_active: list[int] = []
+
+    class TrackingClient(FakeClient):
+        async def post(self, url: str, headers: dict, content: bytes, timeout) -> FakeResponse:
+            seen_active.append(gw.active_requests)
+            return await super().post(url, headers, content, timeout)
+
+    gw._client = TrackingClient()
+    app = FastAPI()
+    manager = BatchManager(tmp_path / "batch", gw, cfg, lambda r: object(), apply_reasoning_defaults)
+    install(app, manager)
+    with TestClient(app) as c:
+        line = {"custom_id": "r0", "method": "POST", "url": "/v1/chat/completions",
+                "body": {"model": "qwen", "messages": [{"role": "user", "content": "hi"}]}}
+        fid = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))}, data={"purpose": "batch"}).json()["id"]
+        bid = c.post("/v1/batches", json={"input_file_id": fid, "endpoint": "/v1/chat/completions",
+                                          "completion_window": "24h"}).json()["id"]
+        for _ in range(100):
+            meta = c.get(f"/v1/batches/{bid}").json()
+            if meta["status"] == "completed":
+                break
+            time.sleep(0.02)
+        assert meta["status"] == "completed"
+        assert seen_active == [1]
+        assert gw.active_requests == 0
+        assert gw._client.calls[0]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_resume_skips_completed_items_without_double_counting(tmp_path) -> None:
+    gw = FakeGW()
+    manager = BatchManager(tmp_path / "batch", gw, FakeCfg(), lambda r: object(), lambda c, p, b: False)
+    lines = [
+        {"custom_id": f"c{i}", "method": "POST", "url": "/v1/chat/completions",
+         "body": {"model": "m", "messages": [{"role": "user", "content": str(i)}]}}
+        for i in range(2)
+    ]
+    fid = manager.create_file("in.jsonl", "batch", ("\n".join(json.dumps(x) for x in lines) + "\n").encode())["id"]
+    out_id = "file_batchout_existing"
+    manager._file_path(out_id).write_text(
+        json.dumps({"id": "r0", "custom_id": "c0", "response": {"status_code": 200, "body": {"ok": 1}}, "error": None}) + "\n",
+        encoding="utf-8",
+    )
+    bid = "batch_resume_test"
+    manager._save_batch(bid, {
+        "id": bid, "object": "batch", "status": "in_progress",
+        "endpoint": "/v1/chat/completions", "completion_window": "24h",
+        "input_file_id": fid, "output_file_id": out_id, "error_file_id": None,
+        "created_at": int(time.time()), "in_progress_at": int(time.time()), "completed_at": None,
+        "request_counts": {"total": 2, "completed": 1, "failed": 0},
+    })
+
+    asyncio.run(manager._run(bid))
+    meta = manager._load_batch(bid)
+    assert meta is not None
+    assert meta["status"] == "completed"
+    assert meta["request_counts"] == {"total": 2, "completed": 2, "failed": 0}
+    assert len(gw._client.calls) == 1
+    assert gw._client.calls[0]["body"]["messages"][0]["content"] == "1"
+
+
+def test_path_traversal_list_and_cancel_and_model_grouping(tmp_path) -> None:
+    app, gw, manager = build(tmp_path)
+    with TestClient(app) as c:
+        assert c.get("/v1/files/..secret").status_code == 400
+        assert c.get("/v1/files/..secret/content").status_code == 400
+        assert c.get("/v1/batches/..secret").status_code == 400
+        assert c.post("/v1/batches/..secret/cancel").status_code == 400
+
+        fid = manager.create_file("in.jsonl", "batch", (json.dumps({
+            "custom_id": "x0", "method": "POST", "url": "/v1/chat/completions",
+            "body": {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+        }) + "\n").encode())["id"]
+        bid = "batch_cancel_test"
+        manager._save_batch(bid, {
+            "id": bid, "object": "batch", "status": "in_progress",
+            "endpoint": "/v1/chat/completions", "completion_window": "24h",
+            "input_file_id": fid, "output_file_id": None, "error_file_id": None,
+            "created_at": int(time.time()), "in_progress_at": int(time.time()), "completed_at": None,
+            "request_counts": {"total": 1, "completed": 0, "failed": 0},
+        })
+        listed = c.get("/v1/batches").json()
+        assert listed["object"] == "list"
+        assert any(b["id"] == bid for b in listed["data"])
+        cancelled = c.post(f"/v1/batches/{bid}/cancel").json()
+        assert cancelled["status"] == "cancelled"
+
+    gw2 = FakeGW()
+    cfg2 = FakeCfg()
+    cfg2.batch_adapter_max_group = 3
+    mgr2 = BatchManager(tmp_path / "batch2", gw2, cfg2, lambda r: object(), lambda c, p, b: False)
+
+    async def send_three():
+        return await asyncio.gather(
+            mgr2.chat_via_batch({"model": "model-b", "messages": []}),
+            mgr2.chat_via_batch({"model": "model-a", "messages": []}),
+            mgr2.chat_via_batch({"model": "model-b", "messages": []}),
+        )
+
+    results = asyncio.run(send_three())
+    assert all(st == 200 for st, _, _ in results)
+    assert [call["body"]["model"] for call in gw2._client.calls] == ["model-a", "model-b", "model-b"]
