@@ -24,8 +24,9 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -97,8 +98,8 @@ class BatchManager:
     def create_file(self, filename: str, purpose: str, content: bytes) -> dict[str, Any]:
         if purpose != "batch":
             raise ValueError("purpose must be 'batch'")
-        lines = [l for l in content.decode("utf-8").splitlines() if l.strip()]
-        parsed = [json.loads(l) for l in lines]
+        lines = [line for line in content.decode("utf-8").splitlines() if line.strip()]
+        parsed = [json.loads(line) for line in lines]
         if not parsed:
             raise ValueError("empty batch file")
         if len(parsed) > MAX_BATCH_REQUESTS:
@@ -130,7 +131,7 @@ class BatchManager:
         path = self._file_path(input_file_id)
         if not path.exists():
             raise ValueError(f"unknown input file {input_file_id}")
-        total = len([l for l in path.read_text().splitlines() if l.strip()])
+        total = len([line for line in path.read_text().splitlines() if line.strip()])
         batch_id = "batch_" + uuid.uuid4().hex[:24]
         now = int(time.time())
         meta: dict[str, Any] = {
@@ -185,7 +186,7 @@ class BatchManager:
             return
         deadline = meta["created_at"] + BATCH_WINDOW_S - time.time() + time.monotonic()
         try:
-            lines = [l for l in self._file_path(meta["input_file_id"]).read_text().splitlines() if l.strip()]
+            lines = [line for line in self._file_path(meta["input_file_id"]).read_text().splitlines() if line.strip()]
         except Exception as exc:
             LOG.error("batch %s: cannot read input: %s", batch_id, exc)
             meta["status"] = "failed"

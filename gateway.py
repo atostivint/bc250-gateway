@@ -22,29 +22,42 @@ simply stays awake (money, not data).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
 import os
-import signal
 import sys
 import time
-import tomllib
-from collections import deque
 from datetime import datetime
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 import uvicorn
-import websockets
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from batch_api import BatchManager, install as install_batch_api
+from config import (
+    ANONYMOUS_CLIENT as ANONYMOUS_CLIENT,
+    LEGACY_CLIENT as LEGACY_CLIENT,
+    Client as Client,
+    Config as Config,
+    _parse_night_hours as _parse_night_hours,
+    _parse_time_windows as _parse_time_windows,
+    apply_reasoning_defaults as apply_reasoning_defaults,
+    is_in_time_windows as is_in_time_windows,
+    seconds_until_next_window as seconds_until_next_window,
+)
+from metrics import _render_metrics as _render_metrics
+from scheduler import (
+    QueueTimeout as QueueTimeout,
+    Scheduler as Scheduler,
+    Ticket as Ticket,
+)
 
 LOG = logging.getLogger("bc250-gateway")
 
@@ -60,451 +73,6 @@ HOP_HEADERS = {
     "content-length",
     "host",
 }
-
-
-# --------------------------------------------------------------------------- #
-# config
-# --------------------------------------------------------------------------- #
-@dataclass(frozen=True)
-class Client:
-    """One API key and the priority it carries.
-
-    The key is a credential: it is never logged and never echoed back, including
-    in /admin/status. `repr=False` keeps it out of the generated repr too -- one
-    stray `LOG.info("%s", client)` is all it would take otherwise.
-    """
-
-    name: str
-    key: str = field(default="", repr=False)
-    priority: str = "high"
-
-
-LEGACY_CLIENT = Client(name="legacy", priority="high")
-ANONYMOUS_CLIENT = Client(name="anonymous", priority="high")
-
-
-def _parse_night_hours(raw: Any) -> tuple[int, int] | None:
-    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
-        return None
-    try:
-        start = int(raw[0])
-        end = int(raw[1])
-    except (TypeError, ValueError):
-        return None
-    if not (0 <= start <= 23 and 0 <= end <= 23):
-        return None
-    return (start, end)
-
-
-def _parse_time_windows(raw: Any) -> list[tuple[int, int]]:
-    """Parse ["HH:MM-HH:MM", ...] into (start_minute, end_minute) in [0, 1440).
-
-    A window with start > end wraps around midnight ("22:00-06:00"). Malformed
-    entries are ignored instead of raising: one typo in a config must never take
-    the gateway down, and an empty list keeps the old always-open behaviour.
-    """
-    windows: list[tuple[int, int]] = []
-    if not isinstance(raw, (list, tuple)):
-        return windows
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        parts = item.split("-")
-        if len(parts) != 2:
-            continue
-        bounds: list[int] = []
-        for part in parts:
-            bits = [bit.strip() for bit in part.split(":")]
-            if len(bits) != 2:
-                break
-            if not all(len(bit) == 2 and bit.isdigit() for bit in bits):
-                break
-            hour = int(bits[0])
-            minute = int(bits[1])
-            if not (0 <= hour <= 23 and 0 <= minute <= 59):
-                break
-            bounds.append(hour * 60 + minute)
-        if len(bounds) != 2:
-            continue
-        windows.append((bounds[0], bounds[1]))
-    return windows
-
-
-def is_in_time_windows(minute_of_day: int, windows: list[tuple[int, int]]) -> bool:
-    """True when the minute is inside a window.
-
-    Half-open by design: the start minute is included, the end minute is not,
-    which is what makes "06:00-07:00" mean sixty minutes and nothing more. A
-    zero-length window is empty, not "all day": an unrestricted schedule is an
-    empty list.
-    """
-    minute = int(minute_of_day) % 1440
-    for start, end in windows:
-        if start == end:
-            continue
-        if start < end:
-            if start <= minute < end:
-                return True
-        elif minute >= start or minute < end:
-            return True
-    return False
-
-
-def seconds_until_next_window(now_dt: datetime, windows: list[tuple[int, int]]) -> int:
-    """Whole seconds until the next window opens; never below 1.
-
-    With no usable window the answer is a neutral 60 s rather than an unbounded
-    sleep, so a caller that retries re-reads the schedule soon after.
-    """
-    now_s = (
-        now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
-        + now_dt.microsecond / 1_000_000
-    )
-    best: float | None = None
-    for start, _end in windows:
-        if start == _end:
-            continue
-        delta = (start * 60 - now_s) % 86400.0
-        if delta == 0.0:
-            delta = 86400.0
-        if best is None or delta < best:
-            best = delta
-    if best is None:
-        return 60
-    return max(1, int(math.ceil(best)))
-
-
-@dataclass
-class Config:
-    listen: str = "127.0.0.1"
-    port: int = 8100
-    api_key: str = ""
-
-    # Identite = une cle dediee par client (voir [[gateway.clients]]). Absent =
-    # aucune priorite : tout le monde est relaye a egalite, comme avant.
-    clients: list[Client] = field(default_factory=list)
-
-    # File admission tenue par la passerelle (voir [queue]) :
-    backend_slots: int = 0        # 0 = pas de file du tout
-    low_slots: int = 1
-    park_timeout: float = 120.0
-    low_can_wake: bool = True
-    low_models: set[str] = field(default_factory=set)
-
-    # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
-    # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
-    # ou pendant une fenetre de batch. Vide = toujours ouvert (compatibilite).
-    low_allowed_hours: list[tuple[int, int]] = field(default_factory=list)
-    low_allow_when_awake: bool = True
-    low_ha_url: str = ""
-    low_ha_entity: str = ""
-    low_ha_token_env: str = "HA_TOKEN"
-    low_ha_allowed_states: set[str] = field(default_factory=lambda: {"on"})
-    low_ha_cache_s: float = 60.0
-    low_batch_delay_s: float = 0.0
-    low_batch_window_s: float = 0.0
-    low_batch_interval_s: float = 0.0
-
-    backend_url: str = "http://127.0.0.1:8080"
-    # Realtime (WebSocket) backend: the speech-to-speech server. Empty disables
-    # the /v1/realtime route. http(s) is normalised to ws(s).
-    speech_url: str = ""
-    speech_start_command: list[str] = field(default_factory=list)
-    speech_stop_command: list[str] = field(default_factory=list)
-    speech_command_timeout: float = 30.0
-    speech_idle_timeout: float = 300.0
-    speech_stop_for_models: set[str] = field(default_factory=set)
-
-    health_path: str = "/health"
-    health_timeout: float = 3.0
-    wake_timeout: float = 180.0
-    poll_interval: float = 2.0
-    models_cache: str = "/var/lib/bc250-gateway/models.json"
-    # Batch API OpenAI-compatible (POST /v1/files, /v1/batches). Opt-in.
-    batch_enabled: bool = False
-    batch_state_dir: str = ""
-    batch_adapter_wait_s: float = 0.5
-    batch_adapter_max_group: int = 16
-
-    # Raisonnement des modeles qui le font par defaut. Un client qui envoie
-    # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
-    reasoning_chat_template_disable: set[str] = field(default_factory=set)
-    reasoning_effort_disable: set[str] = field(default_factory=set)
-
-    wake_command: list[str] = field(default_factory=list)
-    wake_command_timeout: float = 60.0
-    cycle_after_failures: int = 2
-    post_wake_check_command: list[str] = field(default_factory=list)
-    post_wake_check_timeout: float = 15.0
-
-    shutdown_enabled: bool = True
-    idle_timeout: float = 1800.0
-    low_idle_timeout: float = 0.0
-    night_idle_timeout: float = 0.0
-    night_hours: tuple[int, int] | None = None
-    min_uptime: float = 300.0
-    poweroff_command: list[str] = field(default_factory=list)
-    plug_off_command: list[str] = field(default_factory=list)
-    pre_sleep_command: list[str] = field(default_factory=list)
-    pre_sleep_timeout: float = 20.0
-    down_timeout: float = 120.0
-    plug_off_grace: float = 90.0
-    cycle_delay: float = 8.0
-
-    keepawake_file: str = "/var/lib/bc250-gateway/keep-awake"
-    monitor_interval: float = 15.0
-
-    @classmethod
-    def load(cls, path: str) -> "Config":
-        raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
-        c = cls()
-        g = raw.get("gateway", {})
-        c.listen = g.get("listen", c.listen)
-        c.port = int(g.get("port", c.port))
-        c.api_key = g.get("api_key", c.api_key)
-
-        c.clients = []
-        for i, item in enumerate(g.get("clients", []), 1):
-            name = str(item.get("name") or f"client-{i}")
-            key = str(item.get("key", ""))
-            if not key:
-                LOG.warning("gateway.clients[%d] (%s) has no key: entry inert, "
-                            "never used for authentication", i, name)
-            c.clients.append(Client(
-                name=name,
-                key=key,
-                priority="low" if str(item.get("priority", "high")).lower() == "low" else "high",
-            ))
-
-        q = raw.get("queue", {})
-        c.backend_slots = max(0, int(q.get("backend_slots", c.backend_slots)))
-        c.low_slots = max(1, int(q.get("low_slots", c.low_slots)))
-        c.park_timeout = max(0.0, float(q.get("park_timeout", c.park_timeout)))
-        c.low_can_wake = bool(q.get("low_can_wake", c.low_can_wake))
-        c.low_models = set(q.get("low_models", []))
-
-        c.low_allowed_hours = _parse_time_windows(q.get("low_allowed_hours", []))
-        c.low_allow_when_awake = bool(q.get("low_allow_when_awake", c.low_allow_when_awake))
-        c.low_ha_url = str(q.get("low_ha_url", c.low_ha_url) or "").rstrip("/")
-        c.low_ha_entity = str(q.get("low_ha_entity", c.low_ha_entity) or "").strip()
-        c.low_ha_token_env = str(
-            q.get("low_ha_token_env", c.low_ha_token_env) or "HA_TOKEN").strip() or "HA_TOKEN"
-        states_raw = q.get("low_ha_allowed_states", c.low_ha_allowed_states)
-        if isinstance(states_raw, str):
-            states_raw = [states_raw]
-        c.low_ha_allowed_states = {
-            str(s).strip().lower() for s in states_raw
-        } or {"on"}
-        c.low_ha_cache_s = max(0.0, float(q.get("low_ha_cache_s", c.low_ha_cache_s)))
-        c.low_batch_delay_s = max(0.0, float(q.get("low_batch_delay_s", c.low_batch_delay_s)))
-        c.low_batch_window_s = max(0.0, float(q.get("low_batch_window_s", c.low_batch_window_s)))
-        c.low_batch_interval_s = max(
-            0.0, float(q.get("low_batch_interval_s", c.low_batch_interval_s)))
-
-        b = raw.get("backend", {})
-        c.backend_url = b.get("base_url", c.backend_url).rstrip("/")
-        c.health_path = b.get("health_path", c.health_path)
-        c.health_timeout = float(b.get("health_timeout", c.health_timeout))
-        c.wake_timeout = float(b.get("wake_timeout", c.wake_timeout))
-        c.poll_interval = float(b.get("poll_interval", c.poll_interval))
-        c.models_cache = b.get("models_cache", c.models_cache)
-
-        ba = raw.get("batch", {})
-        c.batch_enabled = bool(ba.get("enabled", c.batch_enabled))
-        c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
-        c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
-        c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
-
-        r = raw.get("reasoning_defaults", {})
-        c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))
-        c.reasoning_effort_disable = set(r.get("reasoning_effort_disable", []))
-
-        sp = raw.get("speech", {})
-        c.speech_url = str(sp.get("base_url", c.speech_url) or "").rstrip("/")
-        if c.speech_url.startswith("http://"):
-            c.speech_url = "ws://" + c.speech_url[len("http://"):]
-        elif c.speech_url.startswith("https://"):
-            c.speech_url = "wss://" + c.speech_url[len("https://"):]
-        c.speech_start_command = list(sp.get("start_command", []))
-        c.speech_stop_command = list(sp.get("stop_command", []))
-        c.speech_command_timeout = float(sp.get("command_timeout", c.speech_command_timeout))
-        c.speech_idle_timeout = max(0.0, float(sp.get("idle_timeout", c.speech_idle_timeout)))
-        c.speech_stop_for_models = set(sp.get("stop_for_models", []))
-
-        w = raw.get("wake", {})
-        c.wake_command = list(w.get("command", []))
-        c.wake_command_timeout = float(w.get("timeout", c.wake_command_timeout))
-        c.cycle_after_failures = max(1, int(w.get("cycle_after_failures", c.cycle_after_failures)))
-        c.post_wake_check_command = list(w.get("post_wake_check_command", []))
-        c.post_wake_check_timeout = float(w.get("post_wake_check_timeout", c.post_wake_check_timeout))
-
-        s = raw.get("shutdown", {})
-        c.shutdown_enabled = bool(s.get("enabled", c.shutdown_enabled))
-        c.idle_timeout = float(s.get("idle_timeout", c.idle_timeout))
-        c.low_idle_timeout = max(0.0, float(s.get("low_idle_timeout", c.low_idle_timeout)))
-        c.night_idle_timeout = max(0.0, float(s.get("night_idle_timeout", c.night_idle_timeout)))
-        c.night_hours = _parse_night_hours(s.get("night_hours"))
-        c.min_uptime = float(s.get("min_uptime", c.min_uptime))
-        c.poweroff_command = list(s.get("poweroff_command", []))
-        c.plug_off_command = list(s.get("plug_off_command", []))
-        c.pre_sleep_command = list(s.get("pre_sleep_command", []))
-        c.pre_sleep_timeout = float(s.get("pre_sleep_timeout", c.pre_sleep_timeout))
-        c.down_timeout = float(s.get("down_timeout", c.down_timeout))
-        c.plug_off_grace = max(0.0, float(s.get("plug_off_grace", c.plug_off_grace)))
-        c.cycle_delay = float(s.get("cycle_delay", c.cycle_delay))
-
-        k = raw.get("keepawake", {})
-        c.keepawake_file = k.get("flag_file", c.keepawake_file)
-        c.monitor_interval = float(b.get("monitor_interval", c.monitor_interval))
-        return c
-
-
-def apply_reasoning_defaults(cfg: Config, path: str, payload: Any) -> bool:
-    """Inject a model-specific reasoning default into a chat-completions body.
-
-    Explicit client fields always win. Returns True when the body changed so the
-    caller can re-serialize it before forwarding.
-    """
-    if path != "v1/chat/completions" or not isinstance(payload, dict):
-        return False
-    model = payload.get("model")
-    if not isinstance(model, str):
-        return False
-    changed = False
-    if model in cfg.reasoning_chat_template_disable:
-        ctk = payload.get("chat_template_kwargs")
-        if ctk is None:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
-            changed = True
-        elif isinstance(ctk, dict) and "enable_thinking" not in ctk:
-            ctk["enable_thinking"] = False
-            changed = True
-    if model in cfg.reasoning_effort_disable and "reasoning_effort" not in payload:
-        payload["reasoning_effort"] = "disabled"
-        changed = True
-    if changed:
-        LOG.info("reasoning default injected for model %s", model)
-    return changed
-
-
-# --------------------------------------------------------------------------- #
-# admission queue
-# --------------------------------------------------------------------------- #
-class QueueTimeout(RuntimeError):
-    """A low-priority request waited longer than queue.park_timeout."""
-
-
-class Ticket:
-    """One admission. `release()` is idempotent and must be called exactly once."""
-
-    __slots__ = ("scheduler", "priority", "future", "granted", "slot", "_released")
-
-    def __init__(self, scheduler: "Scheduler", priority: str) -> None:
-        self.scheduler = scheduler
-        self.priority = priority
-        self.future: asyncio.Future[bool] | None = None
-        self.granted = False
-        self.slot = False
-        self._released = False
-
-    def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        if not self.slot:
-            return
-        sched = self.scheduler
-        sched.running[self.priority] = max(0, sched.running[self.priority] - 1)
-        sched.dispatch()
-
-
-class Scheduler:
-    """Gateway-owned admission queue: strict priority, FIFO inside a class."""
-
-    def __init__(self, slot_limit: int, low_slots: int, park_timeout: float) -> None:
-        self.slot_limit = max(0, slot_limit)
-        self.low_slots = max(1, low_slots)
-        self.park_timeout = max(0.0, park_timeout)
-        self.waiting: dict[str, deque[Ticket]] = {"high": deque(), "low": deque()}
-        self.running: dict[str, int] = {"high": 0, "low": 0}
-        self._lock = asyncio.Lock()
-
-    @property
-    def enabled(self) -> bool:
-        return self.slot_limit > 0
-
-    def snapshot(self) -> dict[str, int]:
-        return {
-            "slot_limit": self.slot_limit,
-            "low_slots": self.low_slots,
-            "waiting_high": len(self.waiting["high"]),
-            "waiting_low": len(self.waiting["low"]),
-            "running_high": self.running["high"],
-            "running_low": self.running["low"],
-        }
-
-    async def acquire(self, priority: str) -> Ticket:
-        """Wait for a slot. Raises QueueTimeout (low only) or CancelledError."""
-        if not self.enabled:
-            ticket = Ticket(self, priority)
-            ticket.granted = True
-            return ticket
-
-        ticket = Ticket(self, priority)
-        ticket.future = asyncio.get_running_loop().create_future()
-        async with self._lock:
-            self.waiting[priority].append(ticket)
-            self.dispatch()
-        try:
-            if priority == "low" and self.park_timeout > 0:
-                await asyncio.wait_for(ticket.future, self.park_timeout)
-            else:
-                await ticket.future
-        except asyncio.TimeoutError:
-            self.drop(ticket)
-            raise QueueTimeout(
-                f"no backend slot within {self.park_timeout:g}s for a {priority}-priority request"
-            ) from None
-        except BaseException:
-            self.drop(ticket)
-            raise
-        return ticket
-
-    def drop(self, ticket: Ticket) -> None:
-        """Forget a ticket that will never be used, so it can never be granted."""
-        if ticket.granted:
-            ticket.release()
-            return
-        try:
-            self.waiting[ticket.priority].remove(ticket)
-        except ValueError:
-            return
-        self.dispatch()
-
-    def _admissible(self, priority: str) -> bool:
-        if self.running["high"] + self.running["low"] >= self.slot_limit:
-            return False
-        if priority == "low":
-            return not self.waiting["high"] and self.running["low"] < self.low_slots
-        return True
-
-    def dispatch(self) -> None:
-        """Grant every slot that can be granted right now."""
-        while True:
-            for priority in ("high", "low"):
-                if not self.waiting[priority] or not self._admissible(priority):
-                    continue
-                ticket = self.waiting[priority].popleft()
-                if ticket.future is not None and ticket.future.done():
-                    break
-                ticket.granted = True
-                self.running[priority] += 1
-                ticket.slot = True
-                if ticket.future is not None:
-                    ticket.future.set_result(True)
-                break
-            else:
-                return
 
 
 # --------------------------------------------------------------------------- #
@@ -683,9 +251,12 @@ class Gateway:
     async def _ha_off_peak(self, now_mono: float) -> bool | None:
         """Read the HA boolean entity, cached; None when HA cannot be reached."""
         cached_at = self._ha_off_peak_at
-        if cached_at is not None and self.cfg.low_ha_cache_s > 0:
-            if now_mono - cached_at < self.cfg.low_ha_cache_s:
-                return self._ha_off_peak_val
+        if (
+            cached_at is not None
+            and self.cfg.low_ha_cache_s > 0
+            and now_mono - cached_at < self.cfg.low_ha_cache_s
+        ):
+            return self._ha_off_peak_val
         url = f"{self.cfg.low_ha_url.rstrip('/')}/api/states/{self.cfg.low_ha_entity}"
         token = os.environ.get(self.cfg.low_ha_token_env, "")
         headers = {"authorization": f"Bearer {token}"} if token else {}
@@ -761,10 +332,7 @@ class Gateway:
                 pos = elapsed % interval
                 if delay <= pos < delay + window:
                     return True, 0, "batch_open"
-                if pos < delay:
-                    wait = delay - pos
-                else:
-                    wait = interval - pos + delay
+                wait = delay - pos if pos < delay else interval - pos + delay
             else:
                 # Une seule fenetre de batch par periode hors-pointe.
                 if delay <= elapsed < delay + window:
@@ -786,7 +354,7 @@ class Gateway:
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             proc.kill()
             raise PowerError(f"command timed out after {timeout}s: {argv[0]}")
         if proc.returncode != 0:
@@ -1096,84 +664,6 @@ def sse_error(payload: dict[str, Any]) -> bytes:
     return f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
 
 
-def _render_metrics(gw: Gateway) -> str:
-    now = time.monotonic()
-    off_peak_active, _off_peak_source = gw.off_peak_now()
-    idle_for = (
-        max(0.0, now - max(gw.last_real_request, gw.ready_since))
-        if gw.state == "ready"
-        else 0.0
-    )
-    lines = [
-        "# HELP bc250_gateway_state Current backend state (1 for active state).",
-        "# TYPE bc250_gateway_state gauge",
-    ]
-    for st in ("asleep", "waking", "ready", "sleeping"):
-        lines.append(f'bc250_gateway_state{{state="{st}"}} {1 if gw.state == st else 0}')
-    lines.extend([
-        "# HELP bc250_gateway_wakes_total Total cold/warm wakes completed.",
-        "# TYPE bc250_gateway_wakes_total counter",
-        f"bc250_gateway_wakes_total {gw.wakes}",
-        "# HELP bc250_gateway_sleeps_total Total graceful shutdowns completed.",
-        "# TYPE bc250_gateway_sleeps_total counter",
-        f"bc250_gateway_sleeps_total {gw.sleeps}",
-        "# HELP bc250_gateway_wake_failures_total Consecutive wake failures.",
-        "# TYPE bc250_gateway_wake_failures_total gauge",
-        f"bc250_gateway_wake_failures_total {gw.consecutive_wake_failures}",
-        "# HELP bc250_gateway_unknown_model_rejects_total Requests rejected for unknown model without waking.",
-        "# TYPE bc250_gateway_unknown_model_rejects_total counter",
-        f"bc250_gateway_unknown_model_rejects_total {gw.unknown_model_rejects}",
-        "# HELP bc250_gateway_no_wake_rejects_total Requests rejected due to X-BC250-No-Wake.",
-        "# TYPE bc250_gateway_no_wake_rejects_total counter",
-        f"bc250_gateway_no_wake_rejects_total {gw.no_wake_rejects}",
-        "# HELP bc250_gateway_last_wake_duration_seconds Duration of the most recent wake in seconds.",
-        "# TYPE bc250_gateway_last_wake_duration_seconds gauge",
-        f"bc250_gateway_last_wake_duration_seconds {gw.last_wake_duration_s}",
-        "# HELP bc250_gateway_active_requests Requests currently in flight or parked.",
-        "# TYPE bc250_gateway_active_requests gauge",
-        f"bc250_gateway_active_requests {gw.active_requests}",
-        "# HELP bc250_gateway_active_speech_sessions Active Realtime WebSocket sessions.",
-        "# TYPE bc250_gateway_active_speech_sessions gauge",
-        f"bc250_gateway_active_speech_sessions {gw.active_speech_sessions}",
-        "# HELP bc250_gateway_speech_running Whether on-demand speech service was started.",
-        "# TYPE bc250_gateway_speech_running gauge",
-        f"bc250_gateway_speech_running {1 if gw.speech_running else 0}",
-        "# HELP bc250_gateway_keep_awake Whether keep-awake is active.",
-        "# TYPE bc250_gateway_keep_awake gauge",
-        f"bc250_gateway_keep_awake {1 if gw.keep_awake() else 0}",
-        "# HELP bc250_gateway_idle_seconds Seconds since last real request while ready.",
-        "# TYPE bc250_gateway_idle_seconds gauge",
-        f"bc250_gateway_idle_seconds {idle_for:.1f}",
-        "# HELP bc250_gateway_uma_warning Whether the latest post-wake check failed.",
-        "# TYPE bc250_gateway_uma_warning gauge",
-        f"bc250_gateway_uma_warning {1 if gw.post_wake_warning else 0}",
-        "# HELP bc250_gateway_requests_total Proxied requests admitted by priority.",
-        "# TYPE bc250_gateway_requests_total counter",
-        f'bc250_gateway_requests_total{{priority="high"}} {gw.requests_by_priority["high"]}',
-        f'bc250_gateway_requests_total{{priority="low"}} {gw.requests_by_priority["low"]}',
-        "# HELP bc250_gateway_low_deferred_rejects_total Low-priority requests deferred "
-        "by off-peak or batch scheduling.",
-        "# TYPE bc250_gateway_low_deferred_rejects_total counter",
-        f"bc250_gateway_low_deferred_rejects_total {gw.low_deferred_rejects}",
-        "# HELP bc250_gateway_off_peak Whether low-priority work is allowed right now.",
-        "# TYPE bc250_gateway_off_peak gauge",
-        f"bc250_gateway_off_peak {1 if off_peak_active else 0}",
-    ])
-    if gw.sched.enabled:
-        snap = gw.sched.snapshot()
-        lines.extend([
-            "# HELP bc250_gateway_queue_waiting Requests waiting in admission queue.",
-            "# TYPE bc250_gateway_queue_waiting gauge",
-            f'bc250_gateway_queue_waiting{{priority="high"}} {snap["waiting_high"]}',
-            f'bc250_gateway_queue_waiting{{priority="low"}} {snap["waiting_low"]}',
-            "# HELP bc250_gateway_queue_in_flight Requests holding an admission slot.",
-            "# TYPE bc250_gateway_queue_in_flight gauge",
-            f'bc250_gateway_queue_in_flight{{priority="high"}} {snap["running_high"]}',
-            f'bc250_gateway_queue_in_flight{{priority="low"}} {snap["running_low"]}',
-        ])
-    return "\n".join(lines) + "\n"
-
-
 # --------------------------------------------------------------------------- #
 # app
 # --------------------------------------------------------------------------- #
@@ -1392,10 +882,8 @@ def build_app(gw: Gateway) -> FastAPI:
             try:
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)
                 if r.status_code == 200:
-                    try:
+                    with contextlib.suppress(Exception):
                         gw._store_models_cache(r.json())
-                    except Exception:
-                        pass
                     return Response(r.content, status_code=200,
                                     media_type=r.headers.get("content-type", "application/json"))
             except Exception:
@@ -1460,10 +948,8 @@ def build_app(gw: Gateway) -> FastAPI:
                 pass
             except Exception as exc:
                 LOG.warning("speech bridge error: %s", exc)
-                try:
+                with contextlib.suppress(Exception):
                     await websocket.close(code=1011, reason="speech backend error")
-                except Exception:
-                    pass
         finally:
             now = time.monotonic()
             gw.last_real_request = now
@@ -1534,9 +1020,7 @@ def build_app(gw: Gateway) -> FastAPI:
         priority = client.priority
         if priority == "high" and path.startswith("v1/"):
             hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
-            if hdr_prio == "low":
-                priority = "low"
-            elif req_model and req_model in cfg.low_models and hdr_prio != "high":
+            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
                 priority = "low"
 
         if priority == "low" and path.startswith("v1/"):

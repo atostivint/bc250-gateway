@@ -1,0 +1,335 @@
+"""Configuration loading, client identity, time windows, and reasoning defaults."""
+
+from __future__ import annotations
+
+import logging
+import math
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+LOG = logging.getLogger("bc250-gateway")
+
+
+@dataclass(frozen=True)
+class Client:
+    """One API key and the priority it carries.
+
+    The key is a credential: it is never logged and never echoed back, including
+    in /admin/status. `repr=False` keeps it out of the generated repr too -- one
+    stray `LOG.info("%s", client)` is all it would take otherwise.
+    """
+
+    name: str
+    key: str = field(default="", repr=False)
+    priority: str = "high"
+
+
+LEGACY_CLIENT = Client(name="legacy", priority="high")
+ANONYMOUS_CLIENT = Client(name="anonymous", priority="high")
+
+
+def _parse_night_hours(raw: Any) -> tuple[int, int] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    try:
+        start = int(raw[0])
+        end = int(raw[1])
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start <= 23 and 0 <= end <= 23):
+        return None
+    return (start, end)
+
+
+def _parse_time_windows(raw: Any) -> list[tuple[int, int]]:
+    """Parse ["HH:MM-HH:MM", ...] into (start_minute, end_minute) in [0, 1440).
+
+    A window with start > end wraps around midnight ("22:00-06:00"). Malformed
+    entries are ignored instead of raising: one typo in a config must never take
+    the gateway down, and an empty list keeps the old always-open behaviour.
+    """
+    windows: list[tuple[int, int]] = []
+    if not isinstance(raw, (list, tuple)):
+        return windows
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        parts = item.split("-")
+        if len(parts) != 2:
+            continue
+        bounds: list[int] = []
+        for part in parts:
+            bits = [bit.strip() for bit in part.split(":")]
+            if len(bits) != 2:
+                break
+            if not all(len(bit) == 2 and bit.isdigit() for bit in bits):
+                break
+            hour = int(bits[0])
+            minute = int(bits[1])
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                break
+            bounds.append(hour * 60 + minute)
+        if len(bounds) != 2:
+            continue
+        windows.append((bounds[0], bounds[1]))
+    return windows
+
+
+def is_in_time_windows(minute_of_day: int, windows: list[tuple[int, int]]) -> bool:
+    """True when the minute is inside a window.
+
+    Half-open by design: the start minute is included, the end minute is not,
+    which is what makes "06:00-07:00" mean sixty minutes and nothing more. A
+    zero-length window is empty, not "all day": an unrestricted schedule is an
+    empty list.
+    """
+    minute = int(minute_of_day) % 1440
+    for start, end in windows:
+        if start == end:
+            continue
+        if start < end:
+            if start <= minute < end:
+                return True
+        elif minute >= start or minute < end:
+            return True
+    return False
+
+
+def seconds_until_next_window(now_dt: datetime, windows: list[tuple[int, int]]) -> int:
+    """Whole seconds until the next window opens; never below 1.
+
+    With no usable window the answer is a neutral 60 s rather than an unbounded
+    sleep, so a caller that retries re-reads the schedule soon after.
+    """
+    now_s = (
+        now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        + now_dt.microsecond / 1_000_000
+    )
+    best: float | None = None
+    for start, _end in windows:
+        if start == _end:
+            continue
+        delta = (start * 60 - now_s) % 86400.0
+        if delta == 0.0:
+            delta = 86400.0
+        if best is None or delta < best:
+            best = delta
+    if best is None:
+        return 60
+    return max(1, int(math.ceil(best)))
+
+
+@dataclass
+class Config:
+    listen: str = "127.0.0.1"
+    port: int = 8100
+    api_key: str = ""
+
+    # Identite = une cle dediee par client (voir [[gateway.clients]]). Absent =
+    # aucune priorite : tout le monde est relaye a egalite, comme avant.
+    clients: list[Client] = field(default_factory=list)
+
+    # File admission tenue par la passerelle (voir [queue]) :
+    backend_slots: int = 0        # 0 = pas de file du tout
+    low_slots: int = 1
+    park_timeout: float = 120.0
+    low_can_wake: bool = True
+    low_models: set[str] = field(default_factory=set)
+
+    # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
+    # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
+    # ou pendant une fenetre de batch. Vide = toujours ouvert (compatibilite).
+    low_allowed_hours: list[tuple[int, int]] = field(default_factory=list)
+    low_allow_when_awake: bool = True
+    low_ha_url: str = ""
+    low_ha_entity: str = ""
+    low_ha_token_env: str = "HA_TOKEN"
+    low_ha_allowed_states: set[str] = field(default_factory=lambda: {"on"})
+    low_ha_cache_s: float = 60.0
+    low_batch_delay_s: float = 0.0
+    low_batch_window_s: float = 0.0
+    low_batch_interval_s: float = 0.0
+
+    backend_url: str = "http://127.0.0.1:8080"
+    # Realtime (WebSocket) backend: the speech-to-speech server. Empty disables
+    # the /v1/realtime route. http(s) is normalised to ws(s).
+    speech_url: str = ""
+    speech_start_command: list[str] = field(default_factory=list)
+    speech_stop_command: list[str] = field(default_factory=list)
+    speech_command_timeout: float = 30.0
+    speech_idle_timeout: float = 300.0
+    speech_stop_for_models: set[str] = field(default_factory=set)
+
+    health_path: str = "/health"
+    health_timeout: float = 3.0
+    wake_timeout: float = 180.0
+    poll_interval: float = 2.0
+    models_cache: str = "/var/lib/bc250-gateway/models.json"
+    # Batch API OpenAI-compatible (POST /v1/files, /v1/batches). Opt-in.
+    batch_enabled: bool = False
+    batch_state_dir: str = ""
+    batch_adapter_wait_s: float = 0.5
+    batch_adapter_max_group: int = 16
+
+    # Raisonnement des modeles qui le font par defaut. Un client qui envoie
+    # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
+    reasoning_chat_template_disable: set[str] = field(default_factory=set)
+    reasoning_effort_disable: set[str] = field(default_factory=set)
+
+    wake_command: list[str] = field(default_factory=list)
+    wake_command_timeout: float = 60.0
+    cycle_after_failures: int = 2
+    post_wake_check_command: list[str] = field(default_factory=list)
+    post_wake_check_timeout: float = 15.0
+
+    shutdown_enabled: bool = True
+    idle_timeout: float = 1800.0
+    low_idle_timeout: float = 0.0
+    night_idle_timeout: float = 0.0
+    night_hours: tuple[int, int] | None = None
+    min_uptime: float = 300.0
+    poweroff_command: list[str] = field(default_factory=list)
+    plug_off_command: list[str] = field(default_factory=list)
+    pre_sleep_command: list[str] = field(default_factory=list)
+    pre_sleep_timeout: float = 20.0
+    down_timeout: float = 120.0
+    plug_off_grace: float = 90.0
+    cycle_delay: float = 8.0
+
+    keepawake_file: str = "/var/lib/bc250-gateway/keep-awake"
+    monitor_interval: float = 15.0
+
+    @classmethod
+    def load(cls, path: str) -> Config:
+        raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+        c = cls()
+        g = raw.get("gateway", {})
+        c.listen = g.get("listen", c.listen)
+        c.port = int(g.get("port", c.port))
+        c.api_key = g.get("api_key", c.api_key)
+
+        c.clients = []
+        for i, item in enumerate(g.get("clients", []), 1):
+            name = str(item.get("name") or f"client-{i}")
+            key = str(item.get("key", ""))
+            if not key:
+                LOG.warning("gateway.clients[%d] (%s) has no key: entry inert, "
+                            "never used for authentication", i, name)
+            c.clients.append(Client(
+                name=name,
+                key=key,
+                priority="low" if str(item.get("priority", "high")).lower() == "low" else "high",
+            ))
+
+        q = raw.get("queue", {})
+        c.backend_slots = max(0, int(q.get("backend_slots", c.backend_slots)))
+        c.low_slots = max(1, int(q.get("low_slots", c.low_slots)))
+        c.park_timeout = max(0.0, float(q.get("park_timeout", c.park_timeout)))
+        c.low_can_wake = bool(q.get("low_can_wake", c.low_can_wake))
+        c.low_models = set(q.get("low_models", []))
+
+        c.low_allowed_hours = _parse_time_windows(q.get("low_allowed_hours", []))
+        c.low_allow_when_awake = bool(q.get("low_allow_when_awake", c.low_allow_when_awake))
+        c.low_ha_url = str(q.get("low_ha_url", c.low_ha_url) or "").rstrip("/")
+        c.low_ha_entity = str(q.get("low_ha_entity", c.low_ha_entity) or "").strip()
+        c.low_ha_token_env = str(
+            q.get("low_ha_token_env", c.low_ha_token_env) or "HA_TOKEN").strip() or "HA_TOKEN"
+        states_raw = q.get("low_ha_allowed_states", c.low_ha_allowed_states)
+        if isinstance(states_raw, str):
+            states_raw = [states_raw]
+        c.low_ha_allowed_states = {
+            str(s).strip().lower() for s in states_raw
+        } or {"on"}
+        c.low_ha_cache_s = max(0.0, float(q.get("low_ha_cache_s", c.low_ha_cache_s)))
+        c.low_batch_delay_s = max(0.0, float(q.get("low_batch_delay_s", c.low_batch_delay_s)))
+        c.low_batch_window_s = max(0.0, float(q.get("low_batch_window_s", c.low_batch_window_s)))
+        c.low_batch_interval_s = max(
+            0.0, float(q.get("low_batch_interval_s", c.low_batch_interval_s)))
+
+        b = raw.get("backend", {})
+        c.backend_url = b.get("base_url", c.backend_url).rstrip("/")
+        c.health_path = b.get("health_path", c.health_path)
+        c.health_timeout = float(b.get("health_timeout", c.health_timeout))
+        c.wake_timeout = float(b.get("wake_timeout", c.wake_timeout))
+        c.poll_interval = float(b.get("poll_interval", c.poll_interval))
+        c.models_cache = b.get("models_cache", c.models_cache)
+
+        ba = raw.get("batch", {})
+        c.batch_enabled = bool(ba.get("enabled", c.batch_enabled))
+        c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
+        c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
+        c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
+
+        r = raw.get("reasoning_defaults", {})
+        c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))
+        c.reasoning_effort_disable = set(r.get("reasoning_effort_disable", []))
+
+        sp = raw.get("speech", {})
+        c.speech_url = str(sp.get("base_url", c.speech_url) or "").rstrip("/")
+        if c.speech_url.startswith("http://"):
+            c.speech_url = "ws://" + c.speech_url[len("http://"):]
+        elif c.speech_url.startswith("https://"):
+            c.speech_url = "wss://" + c.speech_url[len("https://"):]
+        c.speech_start_command = list(sp.get("start_command", []))
+        c.speech_stop_command = list(sp.get("stop_command", []))
+        c.speech_command_timeout = float(sp.get("command_timeout", c.speech_command_timeout))
+        c.speech_idle_timeout = max(0.0, float(sp.get("idle_timeout", c.speech_idle_timeout)))
+        c.speech_stop_for_models = set(sp.get("stop_for_models", []))
+
+        w = raw.get("wake", {})
+        c.wake_command = list(w.get("command", []))
+        c.wake_command_timeout = float(w.get("timeout", c.wake_command_timeout))
+        c.cycle_after_failures = max(1, int(w.get("cycle_after_failures", c.cycle_after_failures)))
+        c.post_wake_check_command = list(w.get("post_wake_check_command", []))
+        c.post_wake_check_timeout = float(w.get("post_wake_check_timeout", c.post_wake_check_timeout))
+
+        s = raw.get("shutdown", {})
+        c.shutdown_enabled = bool(s.get("enabled", c.shutdown_enabled))
+        c.idle_timeout = float(s.get("idle_timeout", c.idle_timeout))
+        c.low_idle_timeout = max(0.0, float(s.get("low_idle_timeout", c.low_idle_timeout)))
+        c.night_idle_timeout = max(0.0, float(s.get("night_idle_timeout", c.night_idle_timeout)))
+        c.night_hours = _parse_night_hours(s.get("night_hours"))
+        c.min_uptime = float(s.get("min_uptime", c.min_uptime))
+        c.poweroff_command = list(s.get("poweroff_command", []))
+        c.plug_off_command = list(s.get("plug_off_command", []))
+        c.pre_sleep_command = list(s.get("pre_sleep_command", []))
+        c.pre_sleep_timeout = float(s.get("pre_sleep_timeout", c.pre_sleep_timeout))
+        c.down_timeout = float(s.get("down_timeout", c.down_timeout))
+        c.plug_off_grace = max(0.0, float(s.get("plug_off_grace", c.plug_off_grace)))
+        c.cycle_delay = float(s.get("cycle_delay", c.cycle_delay))
+
+        k = raw.get("keepawake", {})
+        c.keepawake_file = k.get("flag_file", c.keepawake_file)
+        c.monitor_interval = float(b.get("monitor_interval", c.monitor_interval))
+        return c
+
+
+def apply_reasoning_defaults(cfg: Config, path: str, payload: Any) -> bool:
+    """Inject a model-specific reasoning default into a chat-completions body.
+
+    Explicit client fields always win. Returns True when the body changed so the
+    caller can re-serialize it before forwarding.
+    """
+    if path != "v1/chat/completions" or not isinstance(payload, dict):
+        return False
+    model = payload.get("model")
+    if not isinstance(model, str):
+        return False
+    changed = False
+    if model in cfg.reasoning_chat_template_disable:
+        ctk = payload.get("chat_template_kwargs")
+        if ctk is None:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            changed = True
+        elif isinstance(ctk, dict) and "enable_thinking" not in ctk:
+            ctk["enable_thinking"] = False
+            changed = True
+    if model in cfg.reasoning_effort_disable and "reasoning_effort" not in payload:
+        payload["reasoning_effort"] = "disabled"
+        changed = True
+    if changed:
+        LOG.info("reasoning default injected for model %s", model)
+    return changed
