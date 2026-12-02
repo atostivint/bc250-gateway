@@ -61,6 +61,18 @@ class BatchManager:
         self.max_group = int(getattr(cfg, "batch_adapter_max_group", 16))
         self.pending: list[tuple[dict[str, Any], asyncio.Future]] = []
         self._pending_lock = asyncio.Lock()
+        # Un seul lot rejoue a la fois. Pas de Ticket du planificateur : son
+        # park_timeout (120 s) faisait echouer les lots par salve des qu'un
+        # client interactif tenait les slots, au lieu d'attendre la fenetre low.
+        self._run_lock = asyncio.Lock()
+
+    def _on_done(self, task: asyncio.Task) -> None:
+        self.tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            LOG.error("batch worker failed: %s", exc)
 
     # -- persistence -------------------------------------------------------- #
     def _file_path(self, file_id: str) -> Path:
@@ -92,7 +104,7 @@ class BatchManager:
                 LOG.info("resuming batch %s after restart", meta["id"])
                 task = asyncio.create_task(self._run(meta["id"]))
                 self.tasks.add(task)
-                task.add_done_callback(self.tasks.discard)
+                task.add_done_callback(self._on_done)
 
     # -- public helpers ----------------------------------------------------- #
     def create_file(self, filename: str, purpose: str, content: bytes) -> dict[str, Any]:
@@ -152,7 +164,7 @@ class BatchManager:
         self._save_batch(batch_id, meta)
         task = asyncio.create_task(self._run(batch_id))
         self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(self._on_done)
         return meta
 
     # -- worker ------------------------------------------------------------- #
@@ -195,22 +207,20 @@ class BatchManager:
 
         out_id = "file_batchout_" + uuid.uuid4().hex[:24]
         out = self._file_path(out_id)
-        with out.open("w") as fh:
-            for line in lines:
-                item = json.loads(line)
-                custom_id = item["custom_id"]
-                status_code = 500
-                body: dict[str, Any] = {"error": {"message": "batch deadline exceeded"}}
-                if await self._admitted(deadline):
-                    if not await self.gw.ensure_ready():
-                        body = {"error": {"message": "backend unavailable"}}
-                    else:
-                        ticket = None
-                        try:
-                            ticket = await self.gw.sched.acquire("low")
-                        except Exception as exc:
-                            body = {"error": {"message": f"queue: {exc}"}}
-                        if ticket is not None:
+        async with self._run_lock:
+            with out.open("w") as fh:
+                for line in lines:
+                    item = json.loads(line)
+                    custom_id = item["custom_id"]
+                    status_code = 500
+                    body: dict[str, Any] = {"error": {"message": "batch deadline exceeded"}}
+                    # L'admission low decide du moment (opportuniste si la carte est
+                    # eveillee, sinon fenetre 22h-06h). Ensuite on attend le tour
+                    # du lot, sans limite de 120 s et sans voler les slots high.
+                    if await self._admitted(deadline):
+                        if not await self.gw.ensure_ready():
+                            body = {"error": {"message": "backend unavailable"}}
+                        else:
                             try:
                                 status_code, body = await self._execute_one(item)
                             except Exception as exc:
@@ -218,24 +228,23 @@ class BatchManager:
                                 status_code = 502
                                 body = {"error": {"message": str(exc)[:500]}}
                             finally:
-                                ticket.release()
                                 self.gw.note_request("low")
                                 self.gw.last_low_request = time.monotonic()
-                row = {
-                    "id": "batch_req_" + uuid.uuid4().hex[:16],
-                    "custom_id": custom_id,
-                    "response": {
-                        "status_code": status_code,
-                        "request_id": "req_" + uuid.uuid4().hex[:16],
-                        "body": body,
-                    },
-                    "error": None if status_code == 200 else body.get("error"),
-                }
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-                fh.flush()
-                counts = meta["request_counts"]
-                counts["completed" if status_code == 200 else "failed"] += 1
-                self._save_batch(batch_id, meta)
+                    row = {
+                        "id": "batch_req_" + uuid.uuid4().hex[:16],
+                        "custom_id": custom_id,
+                        "response": {
+                            "status_code": status_code,
+                            "request_id": "req_" + uuid.uuid4().hex[:16],
+                            "body": body,
+                        },
+                        "error": None if status_code == 200 else body.get("error"),
+                    }
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    counts = meta["request_counts"]
+                    counts["completed" if status_code == 200 else "failed"] += 1
+                    self._save_batch(batch_id, meta)
         meta["status"] = "completed"
         meta["output_file_id"] = out_id
         meta["completed_at"] = int(time.time())

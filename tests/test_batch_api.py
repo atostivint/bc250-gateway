@@ -1,7 +1,7 @@
 """Tests for the OpenAI-compatible Files/Batches surface on the gateway."""
 from __future__ import annotations
 
-import io
+import asyncio
 import json
 import time
 
@@ -25,8 +25,7 @@ class FakeScheduler:
         self.ticket = FakeTicket()
 
     async def acquire(self, priority: str) -> FakeTicket:
-        assert priority == "low"
-        return self.ticket
+        raise AssertionError("batch worker must not use the request scheduler")
 
 
 class FakeResponse:
@@ -40,9 +39,15 @@ class FakeResponse:
 class FakeClient:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.active = 0
+        self.max_active = 0
 
     async def post(self, url: str, headers: dict, content: bytes, timeout) -> FakeResponse:
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        await asyncio.sleep(0.05)
         self.calls.append({"url": url, "body": json.loads(content)})
+        self.active -= 1
         return FakeResponse()
 
 
@@ -84,59 +89,78 @@ def build(tmp_path):
 
 
 def test_batch_lifecycle(tmp_path) -> None:
-    app, gw, manager = build(tmp_path)
-    c = TestClient(app)
-    line = {"custom_id": "chunk_0", "method": "POST", "url": "/v1/chat/completions",
-            "body": {"model": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL",
-                     "messages": [{"role": "user", "content": "bonjour"}]}}
-    r = c.post("/v1/files", files={"file": ("batch.jsonl", json.dumps(line), "application/json")},
-               data={"purpose": "batch"})
-    assert r.status_code == 200, r.text
-    file_id = r.json()["id"]
-    assert r.json()["purpose"] == "batch"
+    # The context manager keeps one event loop alive for the background task.
+    app, gw, _manager = build(tmp_path)
+    with TestClient(app) as c:
+        line = {"custom_id": "chunk_0", "method": "POST", "url": "/v1/chat/completions",
+                "body": {"model": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL",
+                         "messages": [{"role": "user", "content": "bonjour"}]}}
+        r = c.post("/v1/files", files={"file": ("batch.jsonl", json.dumps(line), "application/json")},
+                   data={"purpose": "batch"})
+        assert r.status_code == 200, r.text
+        file_id = r.json()["id"]
+        assert r.json()["purpose"] == "batch"
 
-    r = c.post("/v1/batches", json={"input_file_id": file_id,
-                                     "endpoint": "/v1/chat/completions",
-                                     "completion_window": "24h"})
-    assert r.status_code == 200, r.text
-    batch_id = r.json()["id"]
-    assert r.json()["request_counts"] == {"total": 1, "completed": 0, "failed": 0}
+        r = c.post("/v1/batches", json={"input_file_id": file_id,
+                                         "endpoint": "/v1/chat/completions",
+                                         "completion_window": "24h"})
+        assert r.status_code == 200, r.text
+        batch_id = r.json()["id"]
+        assert r.json()["request_counts"] == {"total": 1, "completed": 0, "failed": 0}
 
-    for _ in range(100):
-        meta = c.get(f"/v1/batches/{batch_id}").json()
-        if meta["status"] == "completed":
-            break
-        time.sleep(0.05)
-    assert meta["status"] == "completed", meta
-    assert meta["request_counts"] == {"total": 1, "completed": 1, "failed": 0}
-    assert meta["output_file_id"]
+        for _ in range(100):
+            meta = c.get(f"/v1/batches/{batch_id}").json()
+            if meta["status"] == "completed":
+                break
+            time.sleep(0.05)
+        assert meta["status"] == "completed", meta
+        assert meta["request_counts"] == {"total": 1, "completed": 1, "failed": 0}
+        assert meta["output_file_id"]
 
-    out = c.get(f"/v1/files/{meta['output_file_id']}/content").json()
-    assert out["custom_id"] == "chunk_0"
-    assert out["response"]["status_code"] == 200
-    assert out["response"]["body"]["choices"][0]["message"]["content"] == "OK"
-    assert gw.sched.ticket.released is True
-    assert gw.requests == 1
-    assert gw._client.calls[0]["url"] == "http://backend:8080/v1/chat/completions"
+        out = c.get(f"/v1/files/{meta['output_file_id']}/content").json()
+        assert out["custom_id"] == "chunk_0"
+        assert out["response"]["status_code"] == 200
+        assert out["response"]["body"]["choices"][0]["message"]["content"] == "OK"
+        assert gw.requests == 1
+        assert gw._client.calls[0]["url"] == "http://backend:8080/v1/chat/completions"
 
 
 def test_transparent_adapter_groups_requests(tmp_path) -> None:
     app, gw, _manager = build(tmp_path)
-    c = TestClient(app)
-    r = c.post("/batch/v1/chat/completions",
-               json={"model": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL",
-                     "messages": [{"role": "user", "content": "bonjour"}]})
-    assert r.status_code == 200, r.text
-    assert r.json()["choices"][0]["message"]["content"] == "OK"
-    assert gw.requests == 1
+    with TestClient(app) as c:
+        r = c.post("/batch/v1/chat/completions",
+                   json={"model": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL",
+                         "messages": [{"role": "user", "content": "bonjour"}]})
+        assert r.status_code == 200, r.text
+        assert r.json()["choices"][0]["message"]["content"] == "OK"
+        assert gw.requests == 1
 
 
 def test_rejects_bad_purpose_and_url(tmp_path) -> None:
     app, _gw, _manager = build(tmp_path)
-    c = TestClient(app)
-    line = {"custom_id": "x", "method": "POST", "url": "/v1/embeddings", "body": {}}
-    r = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))}, data={"purpose": "batch"})
-    assert r.status_code == 400
-    line["url"] = "/v1/chat/completions"
-    r = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))}, data={"purpose": "assistants"})
-    assert r.status_code == 400
+    with TestClient(app) as c:
+        line = {"custom_id": "x", "method": "POST", "url": "/v1/embeddings", "body": {}}
+        r = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))}, data={"purpose": "batch"})
+        assert r.status_code == 400
+        line["url"] = "/v1/chat/completions"
+        r = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))}, data={"purpose": "assistants"})
+        assert r.status_code == 400
+
+
+def test_batches_are_serialized(tmp_path) -> None:
+    app, gw, manager = build(tmp_path)
+    with TestClient(app) as c:
+        ids = []
+        for i in range(3):
+            line = {"custom_id": f"c{i}", "method": "POST", "url": "/v1/chat/completions",
+                    "body": {"messages": [{"role": "user", "content": "x"}]}}
+            f = c.post("/v1/files", files={"file": ("b.jsonl", json.dumps(line))},
+                       data={"purpose": "batch"}).json()["id"]
+            b = c.post("/v1/batches", json={"input_file_id": f}).json()
+            ids.append(b["id"])
+        for _ in range(200):
+            if all(manager._load_batch(i)["status"] == "completed" for i in ids):
+                break
+            time.sleep(0.05)
+        assert all(manager._load_batch(i)["status"] == "completed" for i in ids)
+        assert gw._client.max_active == 1
