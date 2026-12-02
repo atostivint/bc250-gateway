@@ -24,12 +24,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import signal
 import sys
 import time
 import tomllib
 from collections import deque
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -92,6 +94,84 @@ def _parse_night_hours(raw: Any) -> tuple[int, int] | None:
     return (start, end)
 
 
+def _parse_time_windows(raw: Any) -> list[tuple[int, int]]:
+    """Parse ["HH:MM-HH:MM", ...] into (start_minute, end_minute) in [0, 1440).
+
+    A window with start > end wraps around midnight ("22:00-06:00"). Malformed
+    entries are ignored instead of raising: one typo in a config must never take
+    the gateway down, and an empty list keeps the old always-open behaviour.
+    """
+    windows: list[tuple[int, int]] = []
+    if not isinstance(raw, (list, tuple)):
+        return windows
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        parts = item.split("-")
+        if len(parts) != 2:
+            continue
+        bounds: list[int] = []
+        for part in parts:
+            bits = [bit.strip() for bit in part.split(":")]
+            if len(bits) != 2:
+                break
+            if not all(len(bit) == 2 and bit.isdigit() for bit in bits):
+                break
+            hour = int(bits[0])
+            minute = int(bits[1])
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                break
+            bounds.append(hour * 60 + minute)
+        if len(bounds) != 2:
+            continue
+        windows.append((bounds[0], bounds[1]))
+    return windows
+
+
+def is_in_time_windows(minute_of_day: int, windows: list[tuple[int, int]]) -> bool:
+    """True when the minute is inside a window.
+
+    Half-open by design: the start minute is included, the end minute is not,
+    which is what makes "06:00-07:00" mean sixty minutes and nothing more. A
+    zero-length window is empty, not "all day": an unrestricted schedule is an
+    empty list.
+    """
+    minute = int(minute_of_day) % 1440
+    for start, end in windows:
+        if start == end:
+            continue
+        if start < end:
+            if start <= minute < end:
+                return True
+        elif minute >= start or minute < end:
+            return True
+    return False
+
+
+def seconds_until_next_window(now_dt: datetime, windows: list[tuple[int, int]]) -> int:
+    """Whole seconds until the next window opens; never below 1.
+
+    With no usable window the answer is a neutral 60 s rather than an unbounded
+    sleep, so a caller that retries re-reads the schedule soon after.
+    """
+    now_s = (
+        now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        + now_dt.microsecond / 1_000_000
+    )
+    best: float | None = None
+    for start, _end in windows:
+        if start == _end:
+            continue
+        delta = (start * 60 - now_s) % 86400.0
+        if delta == 0.0:
+            delta = 86400.0
+        if best is None or delta < best:
+            best = delta
+    if best is None:
+        return 60
+    return max(1, int(math.ceil(best)))
+
+
 @dataclass
 class Config:
     listen: str = "127.0.0.1"
@@ -108,6 +188,20 @@ class Config:
     park_timeout: float = 120.0
     low_can_wake: bool = True
     low_models: set[str] = field(default_factory=set)
+
+    # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
+    # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
+    # ou pendant une fenetre de batch. Vide = toujours ouvert (compatibilite).
+    low_allowed_hours: list[tuple[int, int]] = field(default_factory=list)
+    low_allow_when_awake: bool = True
+    low_ha_url: str = ""
+    low_ha_entity: str = ""
+    low_ha_token_env: str = "HA_TOKEN"
+    low_ha_allowed_states: set[str] = field(default_factory=lambda: {"on"})
+    low_ha_cache_s: float = 60.0
+    low_batch_delay_s: float = 0.0
+    low_batch_window_s: float = 0.0
+    low_batch_interval_s: float = 0.0
 
     backend_url: str = "http://127.0.0.1:8080"
     # Realtime (WebSocket) backend: the speech-to-speech server. Empty disables
@@ -181,6 +275,24 @@ class Config:
         c.park_timeout = max(0.0, float(q.get("park_timeout", c.park_timeout)))
         c.low_can_wake = bool(q.get("low_can_wake", c.low_can_wake))
         c.low_models = set(q.get("low_models", []))
+
+        c.low_allowed_hours = _parse_time_windows(q.get("low_allowed_hours", []))
+        c.low_allow_when_awake = bool(q.get("low_allow_when_awake", c.low_allow_when_awake))
+        c.low_ha_url = str(q.get("low_ha_url", c.low_ha_url) or "").rstrip("/")
+        c.low_ha_entity = str(q.get("low_ha_entity", c.low_ha_entity) or "").strip()
+        c.low_ha_token_env = str(
+            q.get("low_ha_token_env", c.low_ha_token_env) or "HA_TOKEN").strip() or "HA_TOKEN"
+        states_raw = q.get("low_ha_allowed_states", c.low_ha_allowed_states)
+        if isinstance(states_raw, str):
+            states_raw = [states_raw]
+        c.low_ha_allowed_states = {
+            str(s).strip().lower() for s in states_raw
+        } or {"on"}
+        c.low_ha_cache_s = max(0.0, float(q.get("low_ha_cache_s", c.low_ha_cache_s)))
+        c.low_batch_delay_s = max(0.0, float(q.get("low_batch_delay_s", c.low_batch_delay_s)))
+        c.low_batch_window_s = max(0.0, float(q.get("low_batch_window_s", c.low_batch_window_s)))
+        c.low_batch_interval_s = max(
+            0.0, float(q.get("low_batch_interval_s", c.low_batch_interval_s)))
 
         b = raw.get("backend", {})
         c.backend_url = b.get("base_url", c.backend_url).rstrip("/")
@@ -411,7 +523,16 @@ class Gateway:
         self.consecutive_wake_failures = 0
         self.unknown_model_rejects = 0
         self.no_wake_rejects = 0
+        self.low_deferred_rejects = 0
         self.requests_by_priority: dict[str, int] = {"high": 0, "low": 0}
+
+        # Planification hors-pointe : override admin (None = automatique), debut
+        # du hors-pointe courant (monotonic), et fin du forcage de batch.
+        self.off_peak_override: bool | None = None
+        self.low_batch_forced_until = 0.0
+        self.off_peak_entered_at: float | None = None
+        self._ha_off_peak_val: bool | None = None
+        self._ha_off_peak_at: float | None = None
         self.post_wake_warning = ""
         self.asleep_ticks = 0
         self.keep_awake_mem = False
@@ -515,6 +636,130 @@ class Gateway:
             if in_night:
                 timeout = min(timeout, self.cfg.night_idle_timeout)
         return timeout
+
+    # -- off-peak / opportunistic / batch scheduling ----------------------- #
+    def _off_peak_local(self, now_dt: datetime) -> tuple[bool, str]:
+        """Off-peak from the config alone: schedule, or always open."""
+        if self.cfg.low_allowed_hours:
+            minute = now_dt.hour * 60 + now_dt.minute
+            return is_in_time_windows(minute, self.cfg.low_allowed_hours), "schedule"
+        return True, "unrestricted"
+
+    def off_peak_now(self, now_dt: datetime | None = None) -> tuple[bool, str]:
+        """Synchronous, I/O-free reading used by /metrics.
+
+        It never talks to Home Assistant: it reports the last known answer and
+        falls back to the local schedule. A metric scrape must not turn into an
+        outbound request every 15 s.
+        """
+        if self.off_peak_override is not None:
+            return self.off_peak_override, "override"
+        if (self.cfg.low_ha_url and self.cfg.low_ha_entity
+                and self._ha_off_peak_val is not None):
+            return self._ha_off_peak_val, "ha"
+        return self._off_peak_local(now_dt or datetime.now().astimezone())
+
+    def _track_off_peak(self, active: bool, now_mono: float) -> None:
+        """Record when the current off-peak period started; batch timing needs it."""
+        if active:
+            if self.off_peak_entered_at is None:
+                self.off_peak_entered_at = now_mono
+        else:
+            self.off_peak_entered_at = None
+
+    async def _ha_off_peak(self, now_mono: float) -> bool | None:
+        """Read the HA boolean entity, cached; None when HA cannot be reached."""
+        cached_at = self._ha_off_peak_at
+        if cached_at is not None and self.cfg.low_ha_cache_s > 0:
+            if now_mono - cached_at < self.cfg.low_ha_cache_s:
+                return self._ha_off_peak_val
+        url = f"{self.cfg.low_ha_url.rstrip('/')}/api/states/{self.cfg.low_ha_entity}"
+        token = os.environ.get(self.cfg.low_ha_token_env, "")
+        headers = {"authorization": f"Bearer {token}"} if token else {}
+        try:
+            r = await self._client.get(url, headers=headers, timeout=3.0)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            body = r.json()
+            if not isinstance(body, dict):
+                raise RuntimeError("state payload is not an object")
+            state = str(body.get("state", "")).strip().lower()
+        except Exception as exc:
+            LOG.warning("home-assistant off-peak read failed (%s): using the local "
+                        "schedule", exc)
+            return None
+        allowed = {s.strip().lower() for s in self.cfg.low_ha_allowed_states}
+        active = state in allowed
+        self._ha_off_peak_val = active
+        self._ha_off_peak_at = now_mono
+        return active
+
+    async def is_off_peak(self, now_dt: datetime | None = None,
+                          now_mono: float | None = None) -> tuple[bool, str]:
+        """Is low-priority work allowed by the clock? Precedence: admin > HA > hours."""
+        now_dt = now_dt or datetime.now().astimezone()
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        if self.off_peak_override is not None:
+            self._track_off_peak(self.off_peak_override, now_mono)
+            return self.off_peak_override, "override"
+        if self.cfg.low_ha_url and self.cfg.low_ha_entity:
+            active = await self._ha_off_peak(now_mono)
+            if active is not None:
+                self._track_off_peak(active, now_mono)
+                return active, "ha"
+            scheduled, _source = self._off_peak_local(now_dt)
+            self._track_off_peak(scheduled, now_mono)
+            return scheduled, "ha_fallback"
+        active, source = self._off_peak_local(now_dt)
+        self._track_off_peak(active, now_mono)
+        return active, source
+
+    async def check_low_admission(self, now_dt: datetime | None = None,
+                                  now_mono: float | None = None) -> tuple[bool, int, str]:
+        """Can a low-priority request start now? (allowed, retry_after_s, reason).
+
+        A machine that is already awake is the cheapest moment to run background
+        work, so low_allow_when_awake short-circuits the whole schedule. When it
+        is off, only the off-peak window and its optional batch slots apply.
+        """
+        if now_mono is None:
+            now_mono = time.monotonic()
+        if self.state == "ready" and self.cfg.low_allow_when_awake:
+            return True, 0, "opportunistic"
+
+        now_dt = now_dt or datetime.now().astimezone()
+        off_peak, _source = await self.is_off_peak(now_dt, now_mono)
+        if not off_peak:
+            if self.cfg.low_allowed_hours:
+                retry = seconds_until_next_window(now_dt, self.cfg.low_allowed_hours)
+            else:
+                retry = 60
+            return False, max(1, retry), "outside_off_peak"
+
+        delay = self.cfg.low_batch_delay_s
+        window = self.cfg.low_batch_window_s
+        interval = self.cfg.low_batch_interval_s
+        if delay > 0 or window > 0:
+            if now_mono < self.low_batch_forced_until:
+                return True, 0, "batch_forced"
+            entered = self.off_peak_entered_at
+            elapsed = max(0.0, now_mono - (now_mono if entered is None else entered))
+            if interval > 0:
+                pos = elapsed % interval
+                if delay <= pos < delay + window:
+                    return True, 0, "batch_open"
+                if pos < delay:
+                    wait = delay - pos
+                else:
+                    wait = interval - pos + delay
+            else:
+                # Une seule fenetre de batch par periode hors-pointe.
+                if delay <= elapsed < delay + window:
+                    return True, 0, "batch_open"
+                wait = (delay - elapsed) if elapsed < delay else 60.0
+            return False, max(1, int(math.ceil(wait))), "batch_waiting"
+
+        return True, 0, "off_peak"
 
     async def _run(self, argv: list[str], timeout: float) -> int:
         if not argv:
@@ -840,6 +1085,7 @@ def sse_error(payload: dict[str, Any]) -> bytes:
 
 def _render_metrics(gw: Gateway) -> str:
     now = time.monotonic()
+    off_peak_active, _off_peak_source = gw.off_peak_now()
     idle_for = (
         max(0.0, now - max(gw.last_real_request, gw.ready_since))
         if gw.state == "ready"
@@ -892,6 +1138,13 @@ def _render_metrics(gw: Gateway) -> str:
         "# TYPE bc250_gateway_requests_total counter",
         f'bc250_gateway_requests_total{{priority="high"}} {gw.requests_by_priority["high"]}',
         f'bc250_gateway_requests_total{{priority="low"}} {gw.requests_by_priority["low"]}',
+        "# HELP bc250_gateway_low_deferred_rejects_total Low-priority requests deferred "
+        "by off-peak or batch scheduling.",
+        "# TYPE bc250_gateway_low_deferred_rejects_total counter",
+        f"bc250_gateway_low_deferred_rejects_total {gw.low_deferred_rejects}",
+        "# HELP bc250_gateway_off_peak Whether low-priority work is allowed right now.",
+        "# TYPE bc250_gateway_off_peak gauge",
+        f"bc250_gateway_off_peak {1 if off_peak_active else 0}",
     ])
     if gw.sched.enabled:
         snap = gw.sched.snapshot()
@@ -933,8 +1186,10 @@ def build_app(gw: Gateway) -> FastAPI:
                                   "first failure the plug is left alone; check the backend "
                                   "address before retrying"}}
 
-    def status_payload() -> dict[str, Any]:
+    async def status_payload() -> dict[str, Any]:
         now = time.monotonic()
+        off_peak, off_peak_source = await gw.is_off_peak(now_mono=now)
+        low_ok, low_retry_s, low_reason = await gw.check_low_admission(now_mono=now)
         return {
             "state": gw.state,
             "wakes": gw.wakes,
@@ -955,6 +1210,15 @@ def build_app(gw: Gateway) -> FastAPI:
             "backend": cfg.backend_url,
             "speech_backend": cfg.speech_url or None,
             "queue": gw.sched.snapshot(),
+            "off_peak": off_peak,
+            "off_peak_source": off_peak_source,
+            "off_peak_override": gw.off_peak_override,
+            "low_batch_open": (
+                now < gw.low_batch_forced_until
+                or (low_ok and low_reason in {"batch_open", "batch_forced"})
+            ),
+            "low_retry_after_s": low_retry_s,
+            "low_deferred_rejects": gw.low_deferred_rejects,
             "clients": known_clients(cfg),
         }
 
@@ -973,7 +1237,7 @@ def build_app(gw: Gateway) -> FastAPI:
     async def admin_status(request: Request) -> JSONResponse:
         if caller(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return JSONResponse(status_payload())
+        return JSONResponse(await status_payload())
 
     @app.post("/admin/wake")
     async def admin_wake(request: Request) -> JSONResponse:
@@ -997,7 +1261,7 @@ def build_app(gw: Gateway) -> FastAPI:
                 pass
 
         ok = await gw.ensure_ready()
-        resp = {**status_payload(), "ok": ok}
+        resp = {**await status_payload(), "ok": ok}
         if model:
             if not ok:
                 resp["prewarm"] = "skipped"
@@ -1030,6 +1294,70 @@ def build_app(gw: Gateway) -> FastAPI:
             persisted = False
         return JSONResponse({"keep_awake": enabled, "persisted": persisted})
 
+    @app.post("/admin/off-peak")
+    async def admin_off_peak(request: Request) -> JSONResponse:
+        client = caller(request)
+        if client is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if client.priority != "high":
+            return forbidden()
+        body: Any = {}
+        raw = await request.body()
+        if raw:
+            try:
+                body = json.loads(raw)
+            except Exception:
+                return JSONResponse({"error": "invalid json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"}, status_code=400)
+        active: Any = body.get("active")
+        if isinstance(active, str):
+            text = active.strip().lower()
+            if text in {"true", "1", "on", "yes"}:
+                active = True
+            elif text in {"false", "0", "off", "no"}:
+                active = False
+            elif text in {"auto", "null", "none", ""}:
+                active = None
+            else:
+                return JSONResponse({"error": "active must be true, false or null"},
+                                    status_code=400)
+        elif active is not None and not isinstance(active, bool):
+            active = bool(active)
+        gw.off_peak_override = active
+        if active:
+            if gw.off_peak_entered_at is None:
+                gw.off_peak_entered_at = time.monotonic()
+        else:
+            gw.off_peak_entered_at = None
+        LOG.info("off-peak override -> %s (admin)", active)
+        return JSONResponse({"off_peak_override": gw.off_peak_override})
+
+    @app.post("/admin/low-batch/open")
+    async def admin_low_batch_open(request: Request) -> JSONResponse:
+        client = caller(request)
+        if client is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if client.priority != "high":
+            return forbidden()
+        body: Any = {}
+        raw = await request.body()
+        if raw:
+            try:
+                body = json.loads(raw)
+            except Exception:
+                return JSONResponse({"error": "invalid json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"}, status_code=400)
+        try:
+            duration = max(0.0, float(body.get("duration_s", 1800.0)))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "duration_s must be a number"}, status_code=400)
+        gw.low_batch_forced_until = time.monotonic() + duration
+        remaining = max(0.0, gw.low_batch_forced_until - time.monotonic())
+        LOG.info("low batch forced open for %.0fs (admin)", duration)
+        return JSONResponse({"low_batch_forced_until_s": round(remaining, 1)})
+
     @app.post("/admin/sleep")
     async def admin_sleep(request: Request) -> JSONResponse:
         client = caller(request)
@@ -1038,7 +1366,8 @@ def build_app(gw: Gateway) -> FastAPI:
         if client.priority != "high":
             return forbidden()
         ok = await gw.sleep_backend()
-        return JSONResponse({**status_payload(), "ok": ok}, status_code=200 if ok else 409)
+        return JSONResponse({**await status_payload(), "ok": ok},
+                            status_code=200 if ok else 409)
 
     # -- OpenAI surface ----------------------------------------------------- #
     @app.get("/v1/models")
@@ -1188,6 +1517,19 @@ def build_app(gw: Gateway) -> FastAPI:
                 priority = "low"
             elif req_model and req_model in cfg.low_models and hdr_prio != "high":
                 priority = "low"
+
+        if priority == "low" and path.startswith("v1/"):
+            allowed, retry_s, reason = await gw.check_low_admission()
+            if not allowed:
+                gw.low_deferred_rejects += 1
+                LOG.info("low-priority request deferred (%s), retry in %ss", reason, retry_s)
+                return JSONResponse(
+                    {"error": {"message": f"low-priority deferred ({reason})",
+                               "type": "off_peak_deferred",
+                               "retry_after_s": retry_s}},
+                    status_code=503,
+                    headers={"retry-after": str(retry_s), "x-bc250-state": gw.state},
+                )
 
         if apply_reasoning_defaults(gw.cfg, path, payload):
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()

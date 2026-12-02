@@ -32,6 +32,12 @@ then cut the plug"). Writing it took one file.
 ## Features
 
 - **Wake on request**, single-flight: N concurrent requests trigger one wake, not N.
+- **Off-peak + opportunistic + batch scheduling.** Low-priority work is held
+  back outside `[queue] low_allowed_hours` so a background indexer cannot
+  decide on its own to wake the machine at 3 a.m.; an already-awake machine
+  still accepts it immediately (`low_allow_when_awake`), and optional batch
+  windows concentrate the rest into a few predictable slots. Deferred requests
+  get a `503` with `Retry-After` — never a silent dead end.
 - **SSE keep-alive during boot.** A cold start is ~50 s of firmware and userspace.
   `stream: true` clients receive `: bc250-waking 12s` comments so no read timeout
   fires; the real stream follows untouched.
@@ -105,6 +111,10 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[[gateway.clients]]` | per-client keys with `name` and `priority` (`"high"` \| `"low"`) |
 | `[queue] backend_slots` | admission queue concurrency limit (`0` disables queueing) |
 | `[queue] low_models` | model IDs treated as `"low"` priority unless `X-BC250-Priority: high` is sent |
+| `[queue] low_allowed_hours` | windows (`["22:00-06:00"]`, `"HH:MM-HH:MM"`, midnight wrap allowed) when `low` work may run; empty = always (default) |
+| `[queue] low_allow_when_awake` | accept `low` work immediately whenever the node is already `ready` (default `true`) |
+| `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`) |
+| `[queue] low_batch_delay_s` / `low_batch_window_s` / `low_batch_interval_s` | open low-priority slots `delay_s` into off-peak for `window_s`, repeating every `interval_s` (`interval_s = 0` = once per period) |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
@@ -118,6 +128,42 @@ the sensible default per model, so clients do not have to know each model's
 template. A field explicitly sent by a client is never overwritten: it can
 always ask for reasoning back. Only `/v1/chat/completions` is rewritten; other
 endpoints and their bodies pass through untouched.
+
+### Off-peak, opportunistic and batch low-priority work
+
+Being admitted by the queue is not the same as being allowed to start. A client
+marked `priority = "low"` also has to pass the schedule:
+
+1. `[queue] low_allowed_hours` — local-time windows such as `["22:00-06:00"]`.
+   Start is inclusive, end is exclusive, and a window whose start is later than
+   its end wraps around midnight. Empty means always allowed, so an existing
+   configuration keeps its behaviour.
+2. `[queue] low_ha_url` + `low_ha_entity` — optional: a Home Assistant boolean
+   entity (state in `low_ha_allowed_states`, default `["on"]`) replaces the
+   hours. The answer is cached for `low_ha_cache_s`; when HA cannot be reached
+   the gateway falls back to `low_allowed_hours`.
+3. `[queue] low_allow_when_awake` (default `true`) — a node that is already
+   `ready` takes low work immediately: it is paying its idle draw anyway, and
+   nothing in flight is interrupted.
+4. `[queue] low_batch_*` — inside off-peak, only open a slot for
+   `low_batch_window_s` every `low_batch_interval_s`, starting
+   `low_batch_delay_s` after off-peak began. With `low_batch_interval_s = 0`
+   there is a single window per off-peak period.
+
+A deferred request is answered at once, without waking anything and without
+parking in the queue:
+
+```json
+{"error": {"message": "low-priority deferred (outside_off_peak)",
+           "type": "off_peak_deferred", "retry_after_s": 41}}
+```
+
+with `Retry-After: 41` and `X-BC250-State`. `/metrics` exposes
+`bc250_gateway_low_deferred_rejects_total` and `bc250_gateway_off_peak`.
+`POST /admin/off-peak {"active": true | false | null}` overrides the decision
+(`null` returns to the schedule) and `POST /admin/low-batch/open
+{"duration_s": 1800}` opens a batch slot now, returning the seconds it stays
+open.
 
 `bc250-plug` is a small example power command for Home Assistant (webhook or REST
 token), kept free of credentials: read them from the environment.
@@ -133,10 +179,12 @@ owner because it sees the real traffic.
 | `POST /v1/chat/completions`, `/v1/completions`, … | proxied, streaming preserved |
 | `GET /v1/models` | served live when awake, from cache when asleep |
 | `GET /health` | gateway liveness (not the backend's) |
-| `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, UMA check) |
-| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue |
+| `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, UMA check) |
+| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision |
 | `POST /admin/wake` / `POST /admin/sleep` | manual control (`POST /admin/wake?model=<id>` also prewarms the model) |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
+| `POST /admin/off-peak` `{"active": true \| false \| null}` | force low-priority work on/off, or `null` to return to the schedule |
+| `POST /admin/low-batch/open` `{"duration_s": 1800}` | open a batch slot now, for `duration_s` seconds (default 1800) |
 
 Request headers supported on `/v1/*`:
 

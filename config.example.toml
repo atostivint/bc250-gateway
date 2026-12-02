@@ -31,6 +31,28 @@ low_can_wake = true
 # (sauf si le client envoie explicitement X-BC250-Priority: high).
 low_models = []
 
+# Hors-pointe : la priorité basse n'entre qu'en fenêtre horaire (heure locale de
+# la passerelle). Format "HH:MM-HH:MM" ; "22:00-06:00" passe minuit. Liste
+# vide = toujours ouvert (comportement historique).
+low_allowed_hours = []
+# Une carte déjà allumée est le moment le moins cher pour du travail de fond :
+# accepter la priorité basse sans attendre la fenêtre (opportuniste).
+low_allow_when_awake = true
+# Source alternative de la décision : un booléen Home Assistant. Quand l'état
+# est dans low_ha_allowed_states, c'est le hors-pointe. Si HA ne répond pas, on
+# retombe sur low_allowed_hours (ou toujours ouvert).
+low_ha_url = ""
+low_ha_entity = ""
+low_ha_token_env = "HA_TOKEN"
+low_ha_allowed_states = ["on"]
+low_ha_cache_s = 60.0
+# Batch : après low_batch_delay_s de hors-pointe, ouvrir low_batch_window_s de
+# service. Avec low_batch_interval_s > 0 la fenêtre se répète ; à 0 il n'y a
+# qu'une seule ouverture par période hors-pointe. 0/0 = pas de batch.
+low_batch_delay_s = 0.0
+low_batch_window_s = 0.0
+low_batch_interval_s = 0.0
+
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
 # ⚠️ Adresse IP : poser une réservation DHCP eero pour la carte, sinon un bail
