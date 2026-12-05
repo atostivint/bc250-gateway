@@ -172,6 +172,7 @@ class Config:
     batch_enabled: bool = False
     batch_state_dir: str = ""
     batch_adapter_wait_s: float = 0.5
+    batch_adapter_timeout_s: float = 1800.0
     batch_adapter_max_group: int = 16
 
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
@@ -261,6 +262,8 @@ class Config:
         c.batch_enabled = bool(ba.get("enabled", c.batch_enabled))
         c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
         c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
+        c.batch_adapter_timeout_s = max(
+            1.0, float(ba.get("adapter_timeout_s", c.batch_adapter_timeout_s)))
         c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
 
         r = raw.get("reasoning_defaults", {})
