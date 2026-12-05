@@ -36,6 +36,8 @@ from typing import Any
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
+from maintenance import deferred_payload as deferred_payload, deferred_response as deferred_response
+
 LOG = logging.getLogger("bc250-gateway.batch")
 
 MAX_BATCH_REQUESTS = 512
@@ -454,6 +456,24 @@ def httpx_timeout() -> Any:
     return httpx.Timeout(600.0, connect=10.0)
 
 
+def _maintenance_defer(manager: BatchManager) -> Response | None:
+    """Defer every batch endpoint through the same flag as low-priority chat."""
+    gw = manager.gw
+    state = getattr(gw, "maintenance", None)
+    if state is None:  # BatchManager also runs against minimal gw fakes.
+        return None
+    expire = getattr(gw, "maybe_expire_maintenance", None)
+    if expire is not None:
+        expire()
+    if not state.enabled:
+        return None
+    retry_s = state.remaining_s()
+    state.deferred_rejects += 1
+    if hasattr(gw, "maintenance_deferred_rejects"):
+        gw.maintenance_deferred_rejects += 1
+    return deferred_response(retry_s)
+
+
 def install(app: FastAPI, manager: BatchManager) -> None:
     @app.post("/v1/files")
     async def upload(
@@ -463,6 +483,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     ) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager.create_file(file.filename or "batch_input.jsonl", purpose, await file.read())
         except Exception as exc:
@@ -474,11 +497,12 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def batched_chat(request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        allowed, retry_s, _reason = await manager.gw.check_low_admission()
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
+        allowed, retry_s, reason = await manager.gw.check_low_admission()
         if not allowed:
-            return JSONResponse({"error": {"message": "low-priority deferred",
-                                           "type": "off_peak_deferred",
-                                           "retry_after_s": retry_s}},
+            return JSONResponse(deferred_payload(retry_s, reason),
                                 status_code=503, headers={"retry-after": str(retry_s)})
         try:
             body = await request.json()
@@ -491,6 +515,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def get_file(file_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             stat = manager._file_path(file_id).stat()
         except ValueError:
@@ -505,6 +532,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def file_content(file_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             data = manager._file_path(file_id).read_bytes()
         except ValueError:
@@ -517,6 +547,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def list_batches(request: Request, limit: int = 20) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         data = manager.list_batches(limit=limit)
         return JSONResponse({"object": "list", "data": data})
 
@@ -524,6 +557,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def create_batch(request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             payload = await request.json()
             meta = manager.create_batch(
@@ -540,6 +576,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def get_batch(batch_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager._load_batch(batch_id)
         except ValueError:
@@ -552,6 +591,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def cancel_batch(batch_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager.cancel_batch(batch_id)
         except ValueError:
