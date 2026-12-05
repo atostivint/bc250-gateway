@@ -66,6 +66,7 @@ class BatchManager:
         # Transparent adapter: groups individual /batch/v1/chat/completions
         # calls into one gateway batch. Kept small and short-lived.
         self.wait_s = float(getattr(cfg, "batch_adapter_wait_s", 0.5))
+        self.adapter_timeout_s = float(getattr(cfg, "batch_adapter_timeout_s", 1800.0))
         self.max_group = int(getattr(cfg, "batch_adapter_max_group", 16))
         self.pending: list[tuple[dict[str, Any], asyncio.Future[Any]]] = []
         self._pending_lock = asyncio.Lock()
@@ -420,13 +421,15 @@ class BatchManager:
             )
             for orig_idx, (body, _fut) in ordered
         ]
+        batch_id = "unknown"
         try:
             fmeta = self.create_file("adapter.jsonl", "batch", ("\n".join(lines) + "\n").encode("utf-8"))
             bmeta = self.create_batch(fmeta["id"], "/v1/chat/completions", "24h")
-            ev = self._done_events.get(bmeta["id"])
+            batch_id = bmeta["id"]
+            ev = self._done_events.get(batch_id)
             if ev is not None:
-                await asyncio.wait_for(ev.wait(), timeout=300.0)
-            meta = self._load_batch(bmeta["id"]) or bmeta
+                await asyncio.wait_for(ev.wait(), timeout=self.adapter_timeout_s)
+            meta = self._load_batch(batch_id) or bmeta
             if meta["status"] != "completed" or not meta.get("output_file_id"):
                 raise RuntimeError(f"batch failed: {meta['status']}")
             rows = {}
@@ -442,6 +445,12 @@ class BatchManager:
                     continue
                 resp = row.get("response", {})
                 fut.set_result((resp.get("status_code", 500), resp.get("body", {}), {}))
+        except asyncio.TimeoutError:
+            LOG.warning("batch %s: adapter timed out after %ss", batch_id, self.adapter_timeout_s)
+            message = f"batch adapter timeout after {self.adapter_timeout_s:g}s (batch {batch_id})"
+            for _body, fut in group:
+                if not fut.done():
+                    fut.set_result((502, {"error": {"message": message}}, {}))
         except Exception as exc:
             for _body, fut in group:
                 if not fut.done():
