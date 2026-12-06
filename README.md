@@ -27,7 +27,9 @@ meant to remove. Here the unit of control is the **power supply**.
 
 Turnkey alternatives did not fit: `ac101m/sleepy-llm` is the closest (MIT, needs a
 JVM, and its shutdown is fire-and-forget — no "wait until the OS is really down,
-then cut the plug"). Writing it took one file.
+then cut the plug"). This one is a handful of small modules instead: `gateway.py` (power state
+machine, proxy, admin routes), `config.py` (TOML), `scheduler.py` (admission
+queue), `batch_api.py` (OpenAI batch endpoints) and `metrics.py` (Prometheus).
 
 ## Features
 
@@ -74,7 +76,7 @@ then cut the plug"). Writing it took one file.
 
 ```bash
 python3 -m venv /opt/bc250-gateway/venv
-/opt/bc250-gateway/venv/bin/pip install fastapi httpx uvicorn
+/opt/bc250-gateway/venv/bin/pip install -r requirements.txt
 
 cp config.example.toml /etc/bc250-gateway/config.toml   # then edit
 BC250_GATEWAY_CONFIG=/etc/bc250-gateway/config.toml \
@@ -87,9 +89,9 @@ set `gateway.api_key`.
 With Docker:
 
 ```bash
-docker build -t bc250-gateway:0.1.2 .
+docker build -t bc250-gateway:0.1.15 .
 docker run --rm -p 8100:8100 -v /etc/bc250-gateway:/etc/bc250-gateway:ro \
-  -v bc250-state:/var/lib/bc250-gateway bc250-gateway:0.1.2
+  -v bc250-state:/var/lib/bc250-gateway bc250-gateway:0.1.15
 ```
 
 ## Configuration
@@ -109,12 +111,17 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[wake] cycle_after_failures` | consecutive failed wakes before cutting power (default 2) |
 | `[gateway] api_key` | if set, every path requires `Authorization: Bearer <key>` |
 | `[[gateway.clients]]` | per-client keys with `name` and `priority` (`"high"` \| `"low"`) |
-| `[queue] backend_slots` | admission queue concurrency limit (`0` disables queueing) |
+| `[queue] backend_slots` | admission queue concurrency limit (`0` disables queueing entirely, and neutralises `low_slots` and `park_timeout`) |
+| `[queue] low_slots` | how many of those slots low-priority work may hold at once (default `1`, minimum `1`) |
+| `[queue] park_timeout` | seconds a low request may wait for a slot before a `429` with `Retry-After: 5` (default `120`). `0` means wait forever — but it is floored to `1` as soon as `backend_slots > 0` and a low client or a `low_models` entry is declared, because such a request would otherwise pin the node awake |
+| `[queue] low_can_wake` | whether low-priority work may wake a sleeping node (default `true`; `false` = only ride an awake one, since a wake costs the idle draw) |
 | `[queue] low_models` | model IDs treated as `"low"` priority unless `X-BC250-Priority: high` is sent |
 | `[queue] low_allowed_hours` | windows (`["22:00-06:00"]`, `"HH:MM-HH:MM"`, midnight wrap allowed) when `low` work may run; empty = always (default) |
 | `[queue] low_allow_when_awake` | accept `low` work immediately whenever the node is already `ready` (default `true`) |
-| `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`) |
-| `[queue] low_batch_delay_s` / `low_batch_window_s` / `low_batch_interval_s` | open low-priority slots `delay_s` into off-peak for `window_s`, repeating every `interval_s` (`interval_s = 0` = once per period) |
+| `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`, and a failed lookup is cached for the same delay before falling back to `low_allowed_hours`) |
+| `[queue] low_batch_delay_s` / `low_batch_window_s` / `low_batch_interval_s` | open low-priority slots `delay_s` into off-peak for `window_s`, repeating every `interval_s` (`interval_s = 0` = once per period). A `window_s` longer than `interval_s` is clamped to it, since the window would never close |
+| `[batch] enabled` / `state_dir` | OpenAI-compatible `POST /v1/files` + `/v1/batches` (default `false`); `state_dir` holds the uploaded files and jobs |
+| `[batch] adapter_wait_s` / `adapter_max_group` | how long the batch adapter waits to coalesce requests and how many it groups per call |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
@@ -141,7 +148,9 @@ marked `priority = "low"` also has to pass the schedule:
 2. `[queue] low_ha_url` + `low_ha_entity` — optional: a Home Assistant boolean
    entity (state in `low_ha_allowed_states`, default `["on"]`) replaces the
    hours. The answer is cached for `low_ha_cache_s`; when HA cannot be reached
-   the gateway falls back to `low_allowed_hours`.
+   the gateway falls back to `low_allowed_hours`. A failed lookup is cached for
+   the same delay, so an HA outage costs one timeout per cache period instead of
+   one per request.
 3. `[queue] low_allow_when_awake` (default `true`) — a node that is already
    `ready` takes low work immediately: it is paying its idle draw anyway, and
    nothing in flight is interrupted.
@@ -179,12 +188,14 @@ owner because it sees the real traffic.
 | `POST /v1/chat/completions`, `/v1/completions`, … | proxied, streaming preserved |
 | `GET /v1/models` | served live when awake, from cache when asleep |
 | `GET /health` | gateway liveness (not the backend's) |
-| `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, UMA check) |
+| `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, `bc250_gateway_active_speech_sessions`, `bc250_gateway_speech_running`, UMA check) |
 | `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision |
-| `POST /admin/wake` / `POST /admin/sleep` | manual control (`POST /admin/wake?model=<id>` also prewarms the model) |
+| `POST /admin/wake` / `POST /admin/sleep` | manual control. `POST /admin/wake?model=<id>` also prewarms the model, in the background by default; add `wait=1` (or `{"wait": true}` in the body) to wait for it. The `prewarm` field then reads `started`, `done`, `failed`, `skipped` (already loaded) or `unknown_model` |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
 | `POST /admin/off-peak` `{"active": true \| false \| null}` | force low-priority work on/off, or `null` to return to the schedule |
 | `POST /admin/low-batch/open` `{"duration_s": 1800}` | open a batch slot now, for `duration_s` seconds (default 1800) |
+| `POST /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content` | upload, inspect and download a batch input file (`[batch] enabled` only) |
+| `POST /v1/batches`, `GET /v1/batches`, `GET /v1/batches/{id}`, `POST /v1/batches/{id}/cancel` | OpenAI batch jobs; they go through the same queue, priority and off-peak rules as any other request |
 
 Request headers supported on `/v1/*`:
 

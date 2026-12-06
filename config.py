@@ -12,6 +12,12 @@ from typing import Any
 
 LOG = logging.getLogger("bc250-gateway")
 
+# `park_timeout = 0` means "wait forever" in Scheduler.acquire. That is only
+# acceptable when no low client can park a request, so the value is floored to
+# this as soon as one is declared: a low client parked without a deadline keeps
+# the machine awake through `active_requests > 0`.
+MIN_LOW_PARK_TIMEOUT_S = 1.0
+
 
 @dataclass(frozen=True)
 class Client:
@@ -202,6 +208,20 @@ class Config:
     keepawake_file: str = "/var/lib/bc250-gateway/keep-awake"
     monitor_interval: float = 15.0
 
+    def resolved_park_timeout(self) -> float:
+        """park_timeout as the scheduler must use it.
+
+        ``0`` disables the low-priority deadline entirely, which pins the machine
+        awake for as long as a low request keeps waiting. Floor it as soon as a
+        low client (or a low-routed model) is declared; with no such client, or
+        with the queue disabled, the configured value is kept untouched.
+        """
+        if self.park_timeout > 0 or self.backend_slots <= 0:
+            return self.park_timeout
+        if any(client.priority == "low" for client in self.clients) or self.low_models:
+            return MIN_LOW_PARK_TIMEOUT_S
+        return 0.0
+
     @classmethod
     def load(cls, path: str) -> Config:
         raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
@@ -228,6 +248,12 @@ class Config:
         c.backend_slots = max(0, int(q.get("backend_slots", c.backend_slots)))
         c.low_slots = max(1, int(q.get("low_slots", c.low_slots)))
         c.park_timeout = max(0.0, float(q.get("park_timeout", c.park_timeout)))
+        resolved_park_timeout = c.resolved_park_timeout()
+        if resolved_park_timeout != c.park_timeout:
+            LOG.warning("queue.park_timeout = %g with a low client would park "
+                        "requests forever: clamped to %gs",
+                        c.park_timeout, resolved_park_timeout)
+            c.park_timeout = resolved_park_timeout
         c.low_can_wake = bool(q.get("low_can_wake", c.low_can_wake))
         c.low_models = set(q.get("low_models", []))
 
@@ -248,6 +274,13 @@ class Config:
         c.low_batch_window_s = max(0.0, float(q.get("low_batch_window_s", c.low_batch_window_s)))
         c.low_batch_interval_s = max(
             0.0, float(q.get("low_batch_interval_s", c.low_batch_interval_s)))
+        # Une fenetre plus longue que son intervalle ne se referme jamais : la
+        # priorite basse entrerait en permanence. La borne est l'intervalle.
+        if c.low_batch_interval_s > 0 and c.low_batch_window_s > c.low_batch_interval_s:
+            LOG.warning("queue.low_batch_window_s (%gs) exceeds low_batch_interval_s "
+                        "(%gs): the window would never close, clamped to the interval",
+                        c.low_batch_window_s, c.low_batch_interval_s)
+            c.low_batch_window_s = c.low_batch_interval_s
 
         b = raw.get("backend", {})
         c.backend_url = b.get("base_url", c.backend_url).rstrip("/")

@@ -903,5 +903,100 @@ class SchedulingWiringTest(unittest.TestCase):
         asyncio.run(gw._client.aclose())
 
 
+class LowWakeAndParkTimeoutTest(unittest.TestCase):
+    """Régressions de la revue du 2026-12-05 : réveil inutile, park_timeout infini."""
+
+    def test_low_queue_timeout_never_wakes_the_backend(self) -> None:
+        asyncio.run(asyncio.wait_for(self._low_queue_timeout_never_wakes(), 20.0))
+
+    async def _low_queue_timeout_never_wakes(self) -> None:
+        cfg = gateway.Config(backend_slots=1, low_slots=1, park_timeout=0.05)
+        gw = gateway.Gateway(cfg)
+        gw._models_cache = {"data": [{"id": "m"}]}
+        gw.state = "asleep"
+        wake_calls: list[int] = []
+
+        async def fake_ensure_ready() -> bool:
+            wake_calls.append(1)
+            return True
+
+        gw.ensure_ready = fake_ensure_ready  # type: ignore[method-assign]
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"id": "ok", "choices": []})
+
+        gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = gateway.build_app(gw)
+        held = await gw.sched.acquire("high")   # le seul créneau est occupé
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://gateway",
+            ) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"X-BC250-Priority": "low"},
+                    json={"model": "m", "messages": []},
+                )
+        finally:
+            held.release()
+            await gw._client.aclose()
+        self.assertEqual(response.status_code, 429, response.text)
+        self.assertEqual(response.json()["error"]["type"], "queue_timeout")
+        self.assertEqual(wake_calls, [],
+                         "un low qui expire dans la file ne doit pas réveiller")
+        self.assertEqual(gw.wakes, 0)
+        self.assertEqual(gw.sched.snapshot()["waiting_low"], 0)
+        self.assertEqual(gw.sched.snapshot()["running_low"], 0)
+
+    def test_zero_park_timeout_is_clamped_when_a_low_client_exists(self) -> None:
+        toml_text = (
+            "[gateway]\n"
+            "[[gateway.clients]]\n"
+            'name = "insight"\n'
+            'key = "sk-low"\n'
+            'priority = "low"\n'
+            "[queue]\n"
+            "backend_slots = 1\n"
+            "park_timeout = 0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.toml"
+            path.write_text(toml_text, encoding="utf-8")
+            cfg = gateway.Config.load(str(path))
+        self.assertEqual(cfg.park_timeout, gateway.MIN_LOW_PARK_TIMEOUT_S)
+        clamped = gateway.Gateway(cfg)
+        high_only = gateway.Gateway(gateway.Config(backend_slots=1, park_timeout=0.0))
+        queue_off = gateway.Gateway(gateway.Config(park_timeout=0.0))
+        try:
+            self.assertEqual(clamped.sched.park_timeout, gateway.MIN_LOW_PARK_TIMEOUT_S)
+            # Aucun client low : 0 garde son sens historique (attente illimitée).
+            self.assertEqual(high_only.sched.park_timeout, 0.0)
+            # File désactivée : la valeur reste intacte, elle ne sert à rien.
+            self.assertEqual(queue_off.sched.park_timeout, 0.0)
+            high_client_only = gateway.Config(
+                backend_slots=1, park_timeout=0.0,
+                clients=[gateway.Client(name="elekt", key="k-hi")])
+            self.assertEqual(high_client_only.resolved_park_timeout(), 0.0)
+        finally:
+            for instance in (clamped, high_only, queue_off):
+                asyncio.run(instance._client.aclose())
+
+    def test_low_batch_window_is_bounded_by_its_interval(self) -> None:
+        toml_text = (
+            "[queue]\n"
+            "low_batch_window_s = 900\n"
+            "low_batch_interval_s = 600\n"
+            "park_timeout = 0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.toml"
+            path.write_text(toml_text, encoding="utf-8")
+            cfg = gateway.Config.load(str(path))
+        self.assertEqual(cfg.low_batch_window_s, 600.0)
+        self.assertEqual(cfg.low_batch_interval_s, 600.0)
+        self.assertEqual(cfg.park_timeout, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

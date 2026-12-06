@@ -22,10 +22,20 @@ priority = "high"
 [queue]
 # Requêtes réellement envoyées au backend en même temps. 0 = OFF (défaut) :
 # tout part en parallèle. Au-delà, la passerelle tient la file avec priorité
-# stricte high > low.
+# stricte high > low. À 0, low_slots et park_timeout ne servent à rien : il n'y
+# a pas de place à réserver ni de file où attendre.
 backend_slots = 0
+# Parmi ces places, combien la priorité basse peut en tenir à la fois.
 low_slots = 1
+# Secondes qu'une requête basse priorité peut attendre une place avant un 429
+# (avec Retry-After: 5).
+# 0 = attendre indéfiniment, mais un plancher de 1 s s'applique dès que
+# backend_slots > 0 et qu'un client low (ou un low_models) est déclaré : sans
+# cela la requête maintiendrait la carte éveillée pour rien.
 park_timeout = 120.0
+# Une carte éveillée est chaude, mais elle coûte ~70 W. À false, la priorité
+# basse ne réveille plus la carte : elle attend qu'un client haute priorité le
+# fasse, ou se contente de la fenêtre hors-pointe.
 low_can_wake = true
 # Modèles traités en basse priorité même sans en-tête X-BC250-Priority: low
 # (sauf si le client envoie explicitement X-BC250-Priority: high).
@@ -49,9 +59,22 @@ low_ha_cache_s = 60.0
 # Batch : après low_batch_delay_s de hors-pointe, ouvrir low_batch_window_s de
 # service. Avec low_batch_interval_s > 0 la fenêtre se répète ; à 0 il n'y a
 # qu'une seule ouverture par période hors-pointe. 0/0 = pas de batch.
+# Exemple : ouvrir 20 min toutes les 2 h -> window_s = 1200, interval_s = 7200.
+# Une fenêtre plus longue que l'intervalle est ramenée à l'intervalle : elle ne
+# se refermerait jamais.
 low_batch_delay_s = 0.0
 low_batch_window_s = 0.0
 low_batch_interval_s = 0.0
+
+# API compatible OpenAI pour le traitement par lot (POST /v1/files, /v1/batches).
+# Désactivée par défaut : sans elle les routes batch ne sont pas montées. Les
+# lots passent par la même file, la même priorité et les mêmes règles de
+# hors-pointe qu'une requête ordinaire.
+# [batch]
+# enabled = true
+# state_dir = "/var/lib/bc250-gateway/batches"
+# adapter_wait_s = 0.5      # temps de regroupement avant d'appeler le backend
+# adapter_max_group = 16    # requêtes regroupées par appel backend
 
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
@@ -106,9 +129,12 @@ post_wake_check_timeout = 15.0
 enabled = true
 idle_timeout = 1800.0      # 30 min sans requête réelle (les /v1/models ne comptent pas)
 # Plafonds adaptatifs optionnels (0 = désactivé) :
+# Exemple : 600 / 300 avec nuit 0h-7h -> extinction après 10 min si seul du
+# trafic basse priorité a tourné, 5 min la nuit. Toujours plafonné par
+# idle_timeout, et jamais avant min_uptime.
 low_idle_timeout = 0.0     # délai réduit si seul du trafic basse priorité a tourné
 night_idle_timeout = 0.0   # délai réduit dans la fenêtre night_hours [début, fin]
-# night_hours = [0, 7]
+# night_hours = [0, 7]     # fenêtre nuit, en heures locales [début, fin)
 min_uptime = 300.0         # jamais d'extinction dans les 5 premières minutes
 pre_sleep_command = ["ssh", "-i", "/var/lib/bc250-gateway/keys/id_ed25519",
                     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
