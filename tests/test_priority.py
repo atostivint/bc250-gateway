@@ -599,6 +599,28 @@ def test_example_config() -> None:
           str(cfg.backend_slots))
     check("config.example.toml: low_can_wake true", cfg.low_can_wake is True,
           str(cfg.low_can_wake))
+    # Hors-pointe : la liste vide livrée = toujours ouvert.
+    check("config.example.toml: low_allowed_hours vide (toujours ouvert)",
+          cfg.low_allowed_hours == [], str(cfg.low_allowed_hours))
+    # [batch] est livré commenté : les valeurs documentées doivent être celles de
+    # config.py (désactivé, 0.5 s de regroupement, 16 requêtes par appel).
+    check("config.example.toml: batch désactivé", cfg.batch_enabled is False,
+          str(cfg.batch_enabled))
+    check("config.example.toml: adapter_wait_s aligné sur le défaut",
+          cfg.batch_adapter_wait_s == 0.5, str(cfg.batch_adapter_wait_s))
+    check("config.example.toml: adapter_max_group aligné sur le défaut",
+          cfg.batch_adapter_max_group == 16, str(cfg.batch_adapter_max_group))
+    # [reasoning_defaults] : les deux listes doivent se charger telles quelles.
+    check("config.example.toml: chat_template_disable lu",
+          cfg.reasoning_chat_template_disable == {
+              "Qwen3.5-9B-Q4_K_M",
+              "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M",
+              "Ternary-Bonsai-2.5-27B-Q2_0",
+              "ccore-web-coder-Q4_K_M",
+          }, str(cfg.reasoning_chat_template_disable))
+    check("config.example.toml: reasoning_effort_disable lu",
+          cfg.reasoning_effort_disable == {"Olala-v1.0-mini-7A1B-q5_k_m"},
+          str(cfg.reasoning_effort_disable))
 
 
 def test_gateway_wiring() -> None:

@@ -65,7 +65,12 @@ def _render_metrics(gw: Any) -> str:
         "by off-peak or batch scheduling.",
         "# TYPE bc250_gateway_low_deferred_rejects_total counter",
         f"bc250_gateway_low_deferred_rejects_total {gw.low_deferred_rejects}",
-        "# HELP bc250_gateway_off_peak Whether low-priority work is allowed right now.",
+        (
+            "# HELP bc250_gateway_off_peak Whether the off-peak schedule currently "
+            "allows low-priority work. With queue.low_allow_when_awake = true low "
+            "work is also admitted outside the schedule while the backend is awake, "
+            "so 0 here does not mean low work is refused."
+        ),
         "# TYPE bc250_gateway_off_peak gauge",
         f"bc250_gateway_off_peak {1 if off_peak_active else 0}",
     ])

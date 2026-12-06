@@ -44,6 +44,7 @@ from batch_api import BatchManager, install as install_batch_api
 from config import (
     ANONYMOUS_CLIENT as ANONYMOUS_CLIENT,
     LEGACY_CLIENT as LEGACY_CLIENT,
+    MIN_LOW_PARK_TIMEOUT_S as MIN_LOW_PARK_TIMEOUT_S,  # noqa: PLC0414 - re-export
     Client as Client,
     Config as Config,
     _parse_night_hours as _parse_night_hours,
@@ -114,12 +115,14 @@ class Gateway:
         self.off_peak_entered_at: float | None = None
         self._ha_off_peak_val: bool | None = None
         self._ha_off_peak_at: float | None = None
+        self._ha_off_peak_failed_at: float | None = None
         self.post_wake_warning = ""
         self.asleep_ticks = 0
         self.keep_awake_mem = False
         self._lock = asyncio.Lock()
         self._speech_lock = asyncio.Lock()
-        self.sched = Scheduler(cfg.backend_slots, cfg.low_slots, cfg.park_timeout)
+        self.sched = Scheduler(cfg.backend_slots, cfg.low_slots,
+                               cfg.resolved_park_timeout())
         self._models_cache: dict[str, Any] | None = None
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0),
@@ -229,14 +232,23 @@ class Gateway:
     def off_peak_now(self, now_dt: datetime | None = None) -> tuple[bool, str]:
         """Synchronous, I/O-free reading used by /metrics.
 
-        It never talks to Home Assistant: it reports the last known answer and
-        falls back to the local schedule. A metric scrape must not turn into an
-        outbound request every 15 s.
+        It never talks to Home Assistant: it reuses the last successful HA answer
+        only while that answer is younger than queue.low_ha_cache_s, then falls
+        back to the local schedule. A metric scrape must not turn into an
+        outbound request every 15 s, and a stale boolean must not outlive the
+        cache either -- is_off_peak() already stops trusting it at that age.
         """
         if self.off_peak_override is not None:
             return self.off_peak_override, "override"
-        if (self.cfg.low_ha_url and self.cfg.low_ha_entity
-                and self._ha_off_peak_val is not None):
+        cached_at = self._ha_off_peak_at
+        if (
+            self.cfg.low_ha_url
+            and self.cfg.low_ha_entity
+            and self._ha_off_peak_val is not None
+            and cached_at is not None
+            and self.cfg.low_ha_cache_s > 0
+            and time.monotonic() - cached_at < self.cfg.low_ha_cache_s
+        ):
             return self._ha_off_peak_val, "ha"
         return self._off_peak_local(now_dt or datetime.now().astimezone())
 
@@ -257,6 +269,15 @@ class Gateway:
             and now_mono - cached_at < self.cfg.low_ha_cache_s
         ):
             return self._ha_off_peak_val
+        # A failed read is cached too: otherwise /admin/status (is_off_peak then
+        # check_low_admission) and every low request pay two 3 s GETs each.
+        failed_at = self._ha_off_peak_failed_at
+        if (
+            failed_at is not None
+            and self.cfg.low_ha_cache_s > 0
+            and now_mono - failed_at < self.cfg.low_ha_cache_s
+        ):
+            return None
         url = f"{self.cfg.low_ha_url.rstrip('/')}/api/states/{self.cfg.low_ha_entity}"
         token = os.environ.get(self.cfg.low_ha_token_env, "")
         headers = {"authorization": f"Bearer {token}"} if token else {}
@@ -271,11 +292,13 @@ class Gateway:
         except Exception as exc:
             LOG.warning("home-assistant off-peak read failed (%s): using the local "
                         "schedule", exc)
+            self._ha_off_peak_failed_at = now_mono
             return None
-        allowed = {s.strip().lower() for s in self.cfg.low_ha_allowed_states}
+        allowed = self.cfg.low_ha_allowed_states
         active = state in allowed
         self._ha_off_peak_val = active
         self._ha_off_peak_at = now_mono
+        self._ha_off_peak_failed_at = None
         return active
 
     async def is_off_peak(self, now_dt: datetime | None = None,
@@ -299,12 +322,18 @@ class Gateway:
         return active, source
 
     async def check_low_admission(self, now_dt: datetime | None = None,
-                                  now_mono: float | None = None) -> tuple[bool, int, str]:
+                                  now_mono: float | None = None,
+                                  off_peak: tuple[bool, str] | None = None
+                                  ) -> tuple[bool, int, str]:
         """Can a low-priority request start now? (allowed, retry_after_s, reason).
 
         A machine that is already awake is the cheapest moment to run background
         work, so low_allow_when_awake short-circuits the whole schedule. When it
         is off, only the off-peak window and its optional batch slots apply.
+
+        Pass `off_peak` (the value of is_off_peak()) when the caller already has
+        it: recomputing it re-reads Home Assistant, and a caller that needs both
+        would otherwise pay the probe twice.
         """
         if now_mono is None:
             now_mono = time.monotonic()
@@ -312,8 +341,10 @@ class Gateway:
             return True, 0, "opportunistic"
 
         now_dt = now_dt or datetime.now().astimezone()
-        off_peak, _source = await self.is_off_peak(now_dt, now_mono)
-        if not off_peak:
+        if off_peak is None:
+            off_peak = await self.is_off_peak(now_dt, now_mono)
+        off_peak_active, _source = off_peak
+        if not off_peak_active:
             if self.cfg.low_allowed_hours:
                 retry = seconds_until_next_window(now_dt, self.cfg.low_allowed_hours)
             else:
@@ -692,7 +723,8 @@ def build_app(gw: Gateway) -> FastAPI:
     async def status_payload() -> dict[str, Any]:
         now = time.monotonic()
         off_peak, off_peak_source = await gw.is_off_peak(now_mono=now)
-        low_ok, low_retry_s, low_reason = await gw.check_low_admission(now_mono=now)
+        low_ok, low_retry_s, low_reason = await gw.check_low_admission(
+            now_mono=now, off_peak=(off_peak, off_peak_source))
         return {
             "state": gw.state,
             "wakes": gw.wakes,
@@ -1067,14 +1099,15 @@ def build_app(gw: Gateway) -> FastAPI:
                 )
 
             wake_ms = 0
-            if priority == "low" and gw.state != "ready":
-                if not cfg.low_can_wake:
-                    return JSONResponse(low_wake_refusal(), status_code=503)
-                t_wake = time.monotonic()
-                if not await gw.ensure_ready():
-                    return JSONResponse(wake_failure_payload(), status_code=503)
-                wake_ms = int(round((time.monotonic() - t_wake) * 1000))
+            # Un client low que low_can_wake interdit est refusé tout de suite,
+            # sans réveil et sans passer par la file : c'est le contrat historique.
+            if priority == "low" and gw.state != "ready" and not cfg.low_can_wake:
+                return JSONResponse(low_wake_refusal(), status_code=503)
 
+            # Le réveil vient APRÈS l'admission, pour les deux priorités : une
+            # requête qui finira en QueueTimeout ne doit pas payer un boot à
+            # froid ni garder la carte éveillée. Quand la file est active,
+            # park_timeout court donc depuis l'admission, pas depuis l'arrivée.
             ticket: Ticket | None = None
             try:
                 if gw.sched.enabled:
@@ -1279,19 +1312,15 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
             yield chunk
         return
 
-    wake_started = time.monotonic()
-    if priority == "low" and gw.state != "ready":
-        if not gw.cfg.low_can_wake:
-            yield sse_error(low_wake_refusal())
-            return
-        result: dict[str, bool] = {"ok": False}
-        async for chunk in _wake_comments(gw, wake_started, result):
-            yield chunk
-        if not result["ok"]:
-            yield sse_error({"detail": "BC-250 failed to wake"})
-            return
-        yield f": bc250-ready {int(time.monotonic() - wake_started)}s\n\n".encode()
+    # Un low que low_can_wake interdit est refusé avant la file, comme en
+    # non-streaming : ni réveil, ni ticket consommé pour rien.
+    if priority == "low" and gw.state != "ready" and not gw.cfg.low_can_wake:
+        yield sse_error(low_wake_refusal())
+        return
 
+    # Le réveil est fait par _stream_when_ready(), une fois le ticket obtenu :
+    # une requête qui expire dans la file ne boote donc jamais la machine, et
+    # park_timeout court depuis l'admission quand la file est active.
     started = time.monotonic()
     acquire = asyncio.create_task(gw.sched.acquire(priority))
     ticket: Ticket | None = None

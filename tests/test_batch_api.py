@@ -273,3 +273,140 @@ def test_path_traversal_list_and_cancel_and_model_grouping(tmp_path) -> None:
     results = asyncio.run(send_three())
     assert all(st == 200 for st, _, _ in results)
     assert [call["body"]["model"] for call in gw2._client.calls] == ["model-a", "model-b", "model-b"]
+
+
+# -- regression: batch adapter under cancellation and load ------------------ #
+
+def batch_meta(batch_id: str, file_id: str, total: int) -> dict:
+    now = int(time.time())
+    return {
+        "id": batch_id, "object": "batch", "status": "in_progress",
+        "endpoint": "/v1/chat/completions", "completion_window": "24h",
+        "input_file_id": file_id, "output_file_id": None, "error_file_id": None,
+        "created_at": now, "in_progress_at": now, "completed_at": None,
+        "request_counts": {"total": total, "completed": 0, "failed": 0},
+    }
+
+
+def test_flush_cancellation_resolves_pending_futures(tmp_path) -> None:
+    """A flush killed mid-batch must answer its callers instead of hanging."""
+
+    class SlowClient(FakeClient):
+        async def post(self, url: str, headers: dict, content: bytes, timeout) -> FakeResponse:
+            await asyncio.sleep(0.2)
+            return await super().post(url, headers, content, timeout)
+
+    async def scenario() -> tuple[int, dict]:
+        gw = FakeGW()
+        gw._client = SlowClient()
+        cfg = FakeCfg()
+        cfg.batch_adapter_max_group = 1
+        manager = BatchManager(tmp_path / "batch", gw, cfg,
+                               lambda request: object(), lambda c, p, b: False)
+        call = asyncio.create_task(manager.chat_via_batch({"model": "m", "messages": []}))
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            if manager._flushes:
+                break
+        assert manager._flushes, "batch flush never started"
+        for task in list(manager._flushes):
+            task.cancel()
+        status, payload, _headers = await asyncio.wait_for(call, timeout=5.0)
+        return status, payload
+
+    status, payload = asyncio.run(scenario())
+    assert status == 502
+    assert "cancel" in payload["error"]["message"]
+
+
+def test_flush_cancelled_before_start_resolves_futures(tmp_path) -> None:
+    """A flush cancelled before its first step has no finally: resolve anyway."""
+
+    async def scenario() -> tuple[int, dict]:
+        manager = BatchManager(tmp_path / "batch", FakeGW(), FakeCfg(),
+                               lambda request: object(), lambda c, p, b: False)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        manager._start_flush([({"model": "m"}, fut)])
+        task = next(iter(manager._flushes))
+        task.cancel()
+        status, payload, _headers = await asyncio.wait_for(fut, timeout=2.0)
+        return status, payload
+
+    status, payload = asyncio.run(scenario())
+    assert status == 502
+    assert "cancel" in payload["error"]["message"]
+
+
+def test_invalid_json_line_fails_batch_without_killing_worker(tmp_path) -> None:
+    """A malformed input line must produce a row and a failed batch, not a crash."""
+    gw = FakeGW()
+    manager = BatchManager(tmp_path / "batch", gw, FakeCfg(),
+                           lambda request: object(), lambda c, p, b: False)
+    good = {"custom_id": "ok", "method": "POST", "url": "/v1/chat/completions",
+            "body": {"model": "m", "messages": [{"role": "user", "content": "hi"}]}}
+    fid = "file_bad_line"
+    manager._file_path(fid).write_text(json.dumps(good) + "\n{not json\n", encoding="utf-8")
+    bid = "batch_bad_line"
+    manager._save_batch(bid, batch_meta(bid, fid, 2))
+
+    asyncio.run(manager._run(bid))
+
+    meta = manager._load_batch(bid)
+    assert meta is not None
+    assert meta["status"] == "failed"
+    assert meta["request_counts"] == {"total": 2, "completed": 1, "failed": 1}
+    assert meta["output_file_id"]
+    rows = [
+        json.loads(line)
+        for line in manager._file_path(meta["output_file_id"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [row["custom_id"] for row in rows] == ["ok", "line_0001"]
+    assert rows[1]["response"]["status_code"] == 400
+    assert gw.requests == 1
+
+
+def test_admission_is_not_serialized_by_run_lock(tmp_path) -> None:
+    """Batches must reach admission together; only execution stays serialized."""
+
+    class BarrierGW(FakeGW):
+        def __init__(self) -> None:
+            super().__init__()
+            self.admissions = 0
+            self.both = asyncio.Event()
+            self.serialized = False
+
+        async def check_low_admission(self):
+            self.admissions += 1
+            if self.admissions >= 2:
+                self.both.set()
+            try:
+                await asyncio.wait_for(self.both.wait(), timeout=0.5)
+            except TimeoutError:
+                self.serialized = True
+            return True, 0, "opportunistic"
+
+    async def scenario() -> tuple[BarrierGW, BatchManager, list[str]]:
+        gw = BarrierGW()
+        manager = BatchManager(tmp_path / "batch", gw, FakeCfg(),
+                               lambda request: object(), lambda c, p, b: False)
+        ids = []
+        for i in range(2):
+            line = {"custom_id": f"c{i}", "method": "POST", "url": "/v1/chat/completions",
+                    "body": {"model": "m", "messages": [{"role": "user", "content": "x"}]}}
+            fid = manager.create_file("in.jsonl", "batch",
+                                      (json.dumps(line) + "\n").encode("utf-8"))["id"]
+            bid = f"batch_gate_{i}"
+            manager._save_batch(bid, batch_meta(bid, fid, 1))
+            ids.append(bid)
+        await asyncio.gather(*(manager._run(bid) for bid in ids))
+        return gw, manager, ids
+
+    gw, manager, ids = asyncio.run(scenario())
+    assert not gw.serialized
+    assert gw.admissions >= 2
+    for bid in ids:
+        meta = manager._load_batch(bid)
+        assert meta is not None
+        assert meta["status"] == "completed"
+        assert meta["request_counts"] == {"total": 1, "completed": 1, "failed": 0}

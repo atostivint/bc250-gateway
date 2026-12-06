@@ -249,6 +249,50 @@ night_hours = [0, 7]
             self.assertEqual(cfg.night_idle_timeout, 300.0)
             self.assertEqual(cfg.night_hours, (0, 7))
 
+    def test_park_timeout_zero_floored_for_low_client(self) -> None:
+        """park_timeout = 0 avec un client low : plancher MIN_LOW_PARK_TIMEOUT_S.
+
+        Attendre indéfiniment maintiendrait la carte éveillée pour une requête
+        qui ne peut pas avancer : Config.load ramène 0 au plancher de 1 s dès
+        qu'un client low est déclaré et que la file est active.
+        """
+        toml_text = """
+[queue]
+backend_slots = 2
+park_timeout = 0
+
+[[gateway.clients]]
+key = "sk-low"
+name = "insight"
+priority = "low"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "c.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = gateway.Config.load(str(p))
+            self.assertEqual(gateway.MIN_LOW_PARK_TIMEOUT_S, 1.0)
+            self.assertEqual(cfg.park_timeout, gateway.MIN_LOW_PARK_TIMEOUT_S)
+            gw = gateway.Gateway(cfg)
+            self.assertEqual(gw.sched.park_timeout, 1.0)
+
+    def test_low_batch_window_clamped_to_interval(self) -> None:
+        """low_batch_window_s > low_batch_interval_s : fenêtre ramenée à l'intervalle.
+
+        Une fenêtre plus longue que son intervalle ne se refermerait jamais et
+        laisserait la priorité basse entrer en permanence.
+        """
+        toml_text = """
+[queue]
+low_batch_window_s = 900
+low_batch_interval_s = 600
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "c.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = gateway.Config.load(str(p))
+            self.assertEqual(cfg.low_batch_window_s, 600.0)
+            self.assertEqual(cfg.low_batch_interval_s, 600.0)
+
 
 if __name__ == "__main__":
     unittest.main()
