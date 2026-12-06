@@ -179,6 +179,11 @@ class Config:
     batch_state_dir: str = ""
     batch_adapter_wait_s: float = 0.5
     batch_adapter_max_group: int = 16
+    # Borne d'attente du lot porte par l'adaptateur transparent avant de rendre
+    # un 502 diagnostique au client ([batch] adapter_timeout_s). C'est la borne
+    # interne : elle doit rester plus courte que adapter_result_timeout_s, qui
+    # borne la requete cliente elle-meme.
+    batch_adapter_timeout_s: float = 1800.0
     # Borne d'attente d'un resultat dans l'adaptateur transparent. Un lot peut
     # patienter jusqu'a la fenetre hors pointe (24 h) avant d'etre servi : la
     # borne doit donc couvrir une nuit entiere. Elle reste finie pour qu'une
@@ -301,6 +306,8 @@ class Config:
         c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
         c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
         c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
+        c.batch_adapter_timeout_s = max(
+            1.0, float(ba.get("adapter_timeout_s", c.batch_adapter_timeout_s)))
         c.batch_adapter_result_timeout_s = max(
             1.0, float(ba.get("adapter_result_timeout_s", c.batch_adapter_result_timeout_s)))
 

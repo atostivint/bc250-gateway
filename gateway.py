@@ -53,6 +53,12 @@ from config import (
     is_in_time_windows as is_in_time_windows,
     seconds_until_next_window as seconds_until_next_window,
 )
+from maintenance import (
+    DEFAULT_TTL_S as DEFAULT_TTL_S,
+    MAX_TTL_S as MAX_TTL_S,
+    MaintenanceState as MaintenanceState,
+    deferred_payload as deferred_payload,
+)
 from metrics import _render_metrics as _render_metrics
 from scheduler import (
     QueueTimeout as QueueTimeout,
@@ -119,6 +125,10 @@ class Gateway:
         self.post_wake_warning = ""
         self.asleep_ticks = 0
         self.keep_awake_mem = False
+        # Maintenance folds into the existing admission path. The flag saved
+        # here is the keep-awake value active before maintenance began.
+        self.maintenance = MaintenanceState()
+        self.maintenance_deferred_rejects = 0
         self._lock = asyncio.Lock()
         self._speech_lock = asyncio.Lock()
         self.sched = Scheduler(cfg.backend_slots, cfg.low_slots,
@@ -199,6 +209,47 @@ class Gateway:
             return Path(self.cfg.keepawake_file).read_text().strip() in {"1", "on", "true"}
         except Exception:
             return False
+
+    def set_keep_awake(self, enabled: bool) -> bool:
+        """Single write path for the keep-awake flag (admin and maintenance)."""
+        self.keep_awake_mem = enabled
+        try:
+            path = Path(self.cfg.keepawake_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text("1\n" if enabled else "0\n")
+            tmp.replace(path)
+            return True
+        except Exception as exc:
+            LOG.warning("keep-awake flag not persisted: %s", exc)
+            return False
+
+    def maybe_expire_maintenance(self, now_mono: float | None = None) -> bool:
+        """Expire from the monitor loop, or lazily when a reader notices."""
+        if not self.maintenance.due(now_mono):
+            return False
+        saved = self.maintenance.saved_keep_awake
+        self.maintenance.disable()
+        if saved is not None:
+            self.set_keep_awake(saved)
+        LOG.info("maintenance expired (ttl); keep-awake restored to %s", saved)
+        return True
+
+    def enable_maintenance(self, reason: str, ttl_s: float) -> None:
+        if not self.maintenance.enabled:
+            self.maintenance.saved_keep_awake = self.keep_awake()
+        self.maintenance.enable(reason, ttl_s)
+        self.set_keep_awake(True)
+        LOG.info("maintenance enabled: %r, ttl=%ss", reason, ttl_s)
+
+    def disable_maintenance(self) -> None:
+        if not self.maintenance.enabled:
+            return
+        saved = self.maintenance.saved_keep_awake
+        self.maintenance.disable()
+        if saved is not None:
+            self.set_keep_awake(saved)
+        LOG.info("maintenance released; keep-awake restored to %s", saved)
 
     def effective_idle_timeout(self, local_hour: int | None = None) -> float:
         """Compute active idle timeout considering low-priority wake and night window."""
@@ -337,6 +388,9 @@ class Gateway:
         """
         if now_mono is None:
             now_mono = time.monotonic()
+        self.maybe_expire_maintenance(now_mono)
+        if self.maintenance.enabled:
+            return False, self.maintenance.remaining_s(now_mono), "maintenance"
         if self.state == "ready" and self.cfg.low_allow_when_awake:
             return True, 0, "opportunistic"
 
@@ -609,6 +663,7 @@ class Gateway:
         while True:
             await asyncio.sleep(min(self.cfg.monitor_interval, 5)
                                  if self.state == "waking" else self.cfg.monitor_interval)
+            self.maybe_expire_maintenance()
             try:
                 if self.state == "ready":
                     if not await self.healthy():
@@ -722,6 +777,7 @@ def build_app(gw: Gateway) -> FastAPI:
 
     async def status_payload() -> dict[str, Any]:
         now = time.monotonic()
+        gw.maybe_expire_maintenance(now)
         off_peak, off_peak_source = await gw.is_off_peak(now_mono=now)
         low_ok, low_retry_s, low_reason = await gw.check_low_admission(
             now_mono=now, off_peak=(off_peak, off_peak_source))
@@ -731,6 +787,7 @@ def build_app(gw: Gateway) -> FastAPI:
             "sleeps": gw.sleeps,
             "wake_failures": gw.consecutive_wake_failures,
             "keep_awake": gw.keep_awake(),
+            "maintenance": gw.maintenance.status(),
             "active_requests": gw.active_requests,
             "active_speech_sessions": gw.active_speech_sessions,
             "speech_running": gw.speech_running,
@@ -819,15 +876,45 @@ def build_app(gw: Gateway) -> FastAPI:
             return forbidden()
         body = await request.json()
         enabled = bool(body.get("enabled", True))
-        gw.keep_awake_mem = enabled
-        try:
-            Path(cfg.keepawake_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(cfg.keepawake_file).write_text("1\n" if enabled else "0\n")
-            persisted = True
-        except Exception as exc:
-            LOG.warning("keep-awake flag not persisted: %s", exc)
-            persisted = False
+        persisted = gw.set_keep_awake(enabled)
         return JSONResponse({"keep_awake": enabled, "persisted": persisted})
+
+    @app.post("/admin/maintenance")
+    async def admin_maintenance(request: Request) -> JSONResponse:
+        client = caller(request)
+        if client is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if client.priority != "high":
+            return forbidden()
+        body: Any = {}
+        raw = await request.body()
+        if raw:
+            try:
+                body = json.loads(raw)
+            except Exception:
+                return JSONResponse({"error": "invalid json"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"}, status_code=400)
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return JSONResponse({"error": "enabled must be a boolean"}, status_code=400)
+        if not enabled:
+            gw.disable_maintenance()
+            return JSONResponse({**gw.maintenance.status(), "ok": True})
+        reason = body.get("reason", "")
+        if not isinstance(reason, str):
+            return JSONResponse({"error": "reason must be a string"}, status_code=400)
+        ttl: Any = body.get("ttl_seconds", DEFAULT_TTL_S)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+            return JSONResponse({"error": "ttl_seconds must be a number"}, status_code=400)
+        ttl = float(ttl)
+        if not math.isfinite(ttl) or ttl <= 0 or ttl > MAX_TTL_S:
+            return JSONResponse(
+                {"error": f"ttl_seconds must be greater than 0 and at most {MAX_TTL_S}"},
+                status_code=400,
+            )
+        gw.enable_maintenance(reason.strip(), ttl)
+        return JSONResponse({**gw.maintenance.status(), "ok": True})
 
     @app.post("/admin/off-peak")
     async def admin_off_peak(request: Request) -> JSONResponse:
@@ -1060,10 +1147,11 @@ def build_app(gw: Gateway) -> FastAPI:
             if not allowed:
                 gw.low_deferred_rejects += 1
                 LOG.info("low-priority request deferred (%s), retry in %ss", reason, retry_s)
+                if reason == "maintenance":
+                    gw.maintenance.deferred_rejects += 1
+                    gw.maintenance_deferred_rejects += 1
                 return JSONResponse(
-                    {"error": {"message": f"low-priority deferred ({reason})",
-                               "type": "off_peak_deferred",
-                               "retry_after_s": retry_s}},
+                    deferred_payload(retry_s, reason),
                     status_code=503,
                     headers={"retry-after": str(retry_s), "x-bc250-state": gw.state},
                 )

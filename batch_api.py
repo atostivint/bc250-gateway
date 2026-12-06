@@ -37,6 +37,8 @@ from typing import Any
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
+from maintenance import deferred_payload as deferred_payload, deferred_response as deferred_response
+
 LOG = logging.getLogger("bc250-gateway.batch")
 
 MAX_BATCH_REQUESTS = 512
@@ -68,6 +70,14 @@ class BatchManager:
         # calls into one gateway batch. Kept small and short-lived.
         self.wait_s = float(getattr(cfg, "batch_adapter_wait_s", 0.5))
         self.max_group = int(getattr(cfg, "batch_adapter_max_group", 16))
+        # Deux bornes imbriquees, toutes deux configurables :
+        #  - adapter_timeout_s ([batch] adapter_timeout_s) borne l'attente du lot
+        #    porte par l'adaptateur et rend un 502 diagnostique ;
+        #  - group_timeout_s ([batch] adapter_result_timeout_s) borne la requete
+        #    cliente elle-meme, plus large (24 h : le lot peut attendre la
+        #    fenetre hors pointe).
+        self.adapter_timeout_s = float(getattr(cfg, "batch_adapter_timeout_s", 1800.0))
+        self.group_timeout_s = float(getattr(cfg, "batch_adapter_result_timeout_s", 24 * 3600.0))
         self.pending: list[tuple[dict[str, Any], asyncio.Future[Any]]] = []
         self._pending_lock = asyncio.Lock()
         # _flush_task ne porte que la temporisation wait_s : une tache de flush
@@ -75,7 +85,6 @@ class BatchManager:
         # deja extrait son groupe.
         self._flush_task: asyncio.Task[None] | None = None
         self._flushes: set[asyncio.Task[None]] = set()
-        self.group_timeout_s = float(cfg.batch_adapter_result_timeout_s)
         # Un seul lot rejoue a la fois. Pas de Ticket du planificateur : son
         # park_timeout (120 s) faisait echouer les lots par salve des qu'un
         # client interactif tenait les slots, au lieu d'attendre la fenetre low.
@@ -598,14 +607,21 @@ class BatchManager:
         bmeta = self.create_batch(fmeta["id"], "/v1/chat/completions", "24h")
         ev = self._done_events.setdefault(bmeta["id"], asyncio.Event())
         try:
-            # Borne explicite et configurable ([batch] adapter_result_timeout_s).
-            # 300 s etait faux : un lot peut attendre la fenetre hors pointe
-            # jusqu'a BATCH_WINDOW_S sous _run_lock.
-            await asyncio.wait_for(ev.wait(), timeout=self.group_timeout_s)
+            # Borne interne configurable ([batch] adapter_timeout_s, 1800 s par
+            # defaut). 300 s etait faux : un lot peut attendre la fenetre hors
+            # pointe jusqu'a BATCH_WINDOW_S sous _run_lock. La borne reste finie
+            # et rend un 502 diagnostique au lieu de bloquer le client ; la
+            # requete cliente garde sa propre borne, plus large
+            # ([batch] adapter_result_timeout_s, voir chat_via_batch).
+            await asyncio.wait_for(ev.wait(), timeout=self.adapter_timeout_s)
         except TimeoutError:
             self.cancel_batch(bmeta["id"])
+            LOG.warning(
+                "batch %s: adapter timed out after %ss", bmeta["id"], self.adapter_timeout_s
+            )
             raise RuntimeError(
-                f"batch {bmeta['id']} unfinished after {self.group_timeout_s:.0f}s"
+                f"batch adapter timeout after {self.adapter_timeout_s:g}s "
+                f"(batch {bmeta['id']})"
             ) from None
         except asyncio.CancelledError:
             self.cancel_batch(bmeta["id"])
@@ -637,6 +653,24 @@ def httpx_timeout() -> Any:
     return httpx.Timeout(600.0, connect=10.0)
 
 
+def _maintenance_defer(manager: BatchManager) -> Response | None:
+    """Defer every batch endpoint through the same flag as low-priority chat."""
+    gw = manager.gw
+    state = getattr(gw, "maintenance", None)
+    if state is None:  # BatchManager also runs against minimal gw fakes.
+        return None
+    expire = getattr(gw, "maybe_expire_maintenance", None)
+    if expire is not None:
+        expire()
+    if not state.enabled:
+        return None
+    retry_s = state.remaining_s()
+    state.deferred_rejects += 1
+    if hasattr(gw, "maintenance_deferred_rejects"):
+        gw.maintenance_deferred_rejects += 1
+    return deferred_response(retry_s)
+
+
 def install(app: FastAPI, manager: BatchManager) -> None:
     @app.post("/v1/files")
     async def upload(
@@ -646,6 +680,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     ) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager.create_file(file.filename or "batch_input.jsonl", purpose, await file.read())
         except Exception as exc:
@@ -657,11 +694,12 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def batched_chat(request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        allowed, retry_s, _reason = await manager.gw.check_low_admission()
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
+        allowed, retry_s, reason = await manager.gw.check_low_admission()
         if not allowed:
-            return JSONResponse({"error": {"message": "low-priority deferred",
-                                           "type": "off_peak_deferred",
-                                           "retry_after_s": retry_s}},
+            return JSONResponse(deferred_payload(retry_s, reason),
                                 status_code=503, headers={"retry-after": str(retry_s)})
         try:
             body = await request.json()
@@ -674,6 +712,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def get_file(file_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             stat = manager._file_path(file_id).stat()
         except ValueError:
@@ -688,6 +729,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def file_content(file_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             data = manager._file_path(file_id).read_bytes()
         except ValueError:
@@ -700,6 +744,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def list_batches(request: Request, limit: int = 20) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         data = manager.list_batches(limit=limit)
         return JSONResponse({"object": "list", "data": data})
 
@@ -707,6 +754,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def create_batch(request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             payload = await request.json()
             meta = manager.create_batch(
@@ -723,6 +773,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def get_batch(batch_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager._load_batch(batch_id)
         except ValueError:
@@ -735,6 +788,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
     async def cancel_batch(batch_id: str, request: Request) -> Response:
         if manager.auth_fn(request) is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        deferred = _maintenance_defer(manager)
+        if deferred is not None:
+            return deferred
         try:
             meta = manager.cancel_batch(batch_id)
         except ValueError:
