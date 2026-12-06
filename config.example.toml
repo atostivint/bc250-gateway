@@ -75,8 +75,10 @@ low_batch_interval_s = 0.0
 # state_dir = "/var/lib/bc250-gateway/batches"
 # adapter_wait_s = 0.5      # temps de regroupement avant d'appeler le backend
 # adapter_max_group = 16    # requêtes regroupées par appel backend
-# adapter_result_timeout_s = 86400.0  # attente max d'un résultat dans
-#                                     # l'adaptateur (une nuit entière)
+# adapter_timeout_s = 1800.0  # attente max du lot porté par l'adaptateur avant
+#                             # un 502 diagnostique (borne interne)
+# adapter_result_timeout_s = 86400.0  # attente max d'un résultat côté requête
+#                                     # cliente (une nuit entière)
 
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
