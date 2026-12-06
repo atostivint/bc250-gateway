@@ -76,6 +76,7 @@ class FakeCfg:
     backend_url = "http://backend:8080"
     batch_adapter_wait_s = 0.05
     batch_adapter_max_group = 2
+    batch_adapter_result_timeout_s = 30.0
 
 
 def build(tmp_path):
@@ -410,3 +411,24 @@ def test_admission_is_not_serialized_by_run_lock(tmp_path) -> None:
         assert meta is not None
         assert meta["status"] == "completed"
         assert meta["request_counts"] == {"total": 1, "completed": 1, "failed": 0}
+
+
+# -- config wiring: [batch] adapter_result_timeout_s ------------------------ #
+
+def test_adapter_result_timeout_knob_is_parsed(tmp_path) -> None:
+    """[batch] adapter_result_timeout_s reaches Config, 24 h when absent."""
+    from config import Config
+
+    assert Config().batch_adapter_result_timeout_s == float(24 * 3600)
+
+    empty = tmp_path / "empty.toml"
+    empty.write_text("", encoding="utf-8")
+    assert Config.load(str(empty)).batch_adapter_result_timeout_s == float(24 * 3600)
+
+    path = tmp_path / "c.toml"
+    path.write_text("[batch]\nadapter_result_timeout_s = 120.0\n", encoding="utf-8")
+    cfg = Config.load(str(path))
+    assert cfg.batch_adapter_result_timeout_s == 120.0
+    manager = BatchManager(tmp_path / "batch", FakeGW(), cfg,
+                           lambda request: object(), lambda c, p, b: False)
+    assert manager.group_timeout_s == 120.0

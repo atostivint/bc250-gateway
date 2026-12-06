@@ -42,12 +42,6 @@ LOG = logging.getLogger("bc250-gateway.batch")
 MAX_BATCH_REQUESTS = 512
 BATCH_WINDOW_S = 24 * 3600
 RETENTION_S = 7 * 86400
-# Borne d'attente d'un resultat dans l'adaptateur transparent. Un lot peut
-# patienter jusqu'a la fenetre hors pointe (BATCH_WINDOW_S, soit 24 h) avant
-# d'etre servi : la borne doit donc couvrir une nuit entiere. Elle reste finie
-# pour qu'une future perdue (worker tue, lot annule, bug interne) rende un 502
-# au client au lieu de le bloquer indefiniment.
-ADAPTER_RESULT_TIMEOUT_S = 24 * 3600
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -81,9 +75,7 @@ class BatchManager:
         # deja extrait son groupe.
         self._flush_task: asyncio.Task[None] | None = None
         self._flushes: set[asyncio.Task[None]] = set()
-        self.group_timeout_s = float(
-            getattr(cfg, "batch_adapter_result_timeout_s", ADAPTER_RESULT_TIMEOUT_S)
-        )
+        self.group_timeout_s = float(cfg.batch_adapter_result_timeout_s)
         # Un seul lot rejoue a la fois. Pas de Ticket du planificateur : son
         # park_timeout (120 s) faisait echouer les lots par salve des qu'un
         # client interactif tenait les slots, au lieu d'attendre la fenetre low.
@@ -606,7 +598,7 @@ class BatchManager:
         bmeta = self.create_batch(fmeta["id"], "/v1/chat/completions", "24h")
         ev = self._done_events.setdefault(bmeta["id"], asyncio.Event())
         try:
-            # Borne explicite et configurable (batch_adapter_result_timeout_s).
+            # Borne explicite et configurable ([batch] adapter_result_timeout_s).
             # 300 s etait faux : un lot peut attendre la fenetre hors pointe
             # jusqu'a BATCH_WINDOW_S sous _run_lock.
             await asyncio.wait_for(ev.wait(), timeout=self.group_timeout_s)
