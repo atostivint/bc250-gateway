@@ -179,6 +179,12 @@ class Config:
     batch_state_dir: str = ""
     batch_adapter_wait_s: float = 0.5
     batch_adapter_max_group: int = 16
+    # Borne d'attente d'un resultat dans l'adaptateur transparent. Un lot peut
+    # patienter jusqu'a la fenetre hors pointe (24 h) avant d'etre servi : la
+    # borne doit donc couvrir une nuit entiere. Elle reste finie pour qu'une
+    # future perdue (worker tue, lot annule, bug interne) rende un 502 au client
+    # au lieu de le bloquer indefiniment.
+    batch_adapter_result_timeout_s: float = 24 * 3600.0
 
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
@@ -295,6 +301,8 @@ class Config:
         c.batch_state_dir = str(ba.get("state_dir", c.batch_state_dir) or "")
         c.batch_adapter_wait_s = max(0.0, float(ba.get("adapter_wait_s", c.batch_adapter_wait_s)))
         c.batch_adapter_max_group = max(1, int(ba.get("adapter_max_group", c.batch_adapter_max_group)))
+        c.batch_adapter_result_timeout_s = max(
+            1.0, float(ba.get("adapter_result_timeout_s", c.batch_adapter_result_timeout_s)))
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))

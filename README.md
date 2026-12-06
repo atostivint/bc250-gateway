@@ -122,6 +122,7 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[queue] low_batch_delay_s` / `low_batch_window_s` / `low_batch_interval_s` | open low-priority slots `delay_s` into off-peak for `window_s`, repeating every `interval_s` (`interval_s = 0` = once per period). A `window_s` longer than `interval_s` is clamped to it, since the window would never close |
 | `[batch] enabled` / `state_dir` | OpenAI-compatible `POST /v1/files` + `/v1/batches` (default `false`); `state_dir` holds the uploaded files and jobs |
 | `[batch] adapter_wait_s` / `adapter_max_group` | how long the batch adapter waits to coalesce requests and how many it groups per call |
+| `[batch] adapter_result_timeout_s` | how long the transparent adapter waits for a batch result before cancelling it and answering a `502` (default `86400`, one night: a batch may wait for the whole off-peak window) |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
