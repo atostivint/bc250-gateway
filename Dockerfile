@@ -26,10 +26,9 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install -r /app/requirements.txt
 
-COPY gateway.py /app/gateway.py
-COPY config.py scheduler.py metrics.py maintenance.py /app/
-COPY batch_api.py /app/batch_api.py
-COPY auth.py models_cache.py off_peak.py power.py speech.py proxy.py admin.py /app/
+# Tous les modules racine (liste explicite interdite : telemetry.py oublié en
+# 2026-12-07 a cassé l'image 0.2.0 au démarrage — ModuleNotFoundError).
+COPY *.py /app/
 COPY batch/ /app/batch/
 COPY bc250-plug /usr/local/bin/bc250-plug
 RUN chmod 0755 /usr/local/bin/bc250-plug /app/gateway.py
