@@ -94,6 +94,9 @@ def install(app: FastAPI, manager: BatchManager) -> None:
             return deferred
         allowed, retry_s, reason = await manager.gw.check_low_admission()
         if not allowed:
+            # Miroir de proxy.py : un refus d'admission low se compte, sinon
+            # /admin/status et /metrics sous-estiment les rejets du chemin batch.
+            manager.gw.low_deferred_rejects = getattr(manager.gw, "low_deferred_rejects", 0) + 1
             return JSONResponse(deferred_payload(retry_s, reason),
                                 status_code=503, headers={"retry-after": str(retry_s)})
         try:

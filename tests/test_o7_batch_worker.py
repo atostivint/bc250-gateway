@@ -13,7 +13,10 @@ import asyncio
 import json
 import time
 
-from batch_api import BatchManager
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from batch_api import BatchManager, install
 
 
 class _Response:
@@ -79,6 +82,7 @@ class _Gateway:
         self.retry_s = retry_s
         self.probes = 0
         self.low_notes = 0
+        self.low_deferred_rejects = 0
         self.last_low_request = 0.0
         self.speech_stops: list[str] = []
 
@@ -420,3 +424,31 @@ def test_execute_one_takes_one_copy_and_keeps_non_string_keys(tmp_path) -> None:
     assert gw._client.calls[-1]["body"]["reasoning"] == {"effort": "low"}
     assert json.dumps(item["body"], sort_keys=True) == before
     assert payload["model"] == "m"
+
+
+# -- (6) the batched chat path counts the rejects it defers ---------------- #
+
+
+def test_batched_chat_counts_the_requests_it_defers(tmp_path) -> None:
+    """A batch chat refused outside the low window must reach the counter.
+
+    proxy.py already increments `low_deferred_rejects` on the same refusal; the
+    batched path stayed silent, so /admin/status and /metrics under-counted it.
+    """
+    gw = _Gateway(admitted=False, retry_s=3600)
+    manager = _manager(tmp_path, gw)
+    app = FastAPI()
+    install(app, manager)
+    body = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+
+    with TestClient(app) as client:
+        first = client.post("/batch/v1/chat/completions", json=body)
+        second = client.post("/batch/v1/chat/completions", json=body)
+
+    assert first.status_code == 503
+    assert first.headers["retry-after"] == "3600"
+    assert first.json()["error"]["type"] == "off_peak_deferred"
+    assert second.status_code == 503
+    assert gw.low_deferred_rejects == 2
+    # Le refus reste une reponse, pas un appel upstream.
+    assert gw._client.calls == []
