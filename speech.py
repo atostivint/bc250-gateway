@@ -23,12 +23,22 @@ LOG = logging.getLogger("bc250-gateway")
 class SpeechMixin:
     """Starts and stops the speech backend on demand."""
 
+    async def _speech_already_up(self) -> bool:
+        """True when the speech server was started and still accepts connections."""
+        return self.speech_running and await _speech_port_open(self.cfg.speech_url)
+
     async def ensure_speech_started(self) -> bool:
         """Start the remote speech-to-speech service on demand when configured."""
         self.last_speech_activity = time.monotonic()
         if not self.cfg.speech_start_command:
             return True
+        # Already up: skip the start command entirely. A cheap TCP probe guards
+        # the cached flag, so a server that died underneath is restarted.
+        if await self._speech_already_up():
+            return True
         async with self._speech_lock:
+            if await self._speech_already_up():
+                return True
             try:
                 await self._run(self.cfg.speech_start_command, self.cfg.speech_command_timeout)
                 self.speech_running = True
@@ -42,8 +52,11 @@ class SpeechMixin:
         """Stop the remote speech-to-speech service if idle and no session is active."""
         if not self.cfg.speech_stop_command or self.active_speech_sessions > 0:
             return False
+        # Nothing to stop: never spawn the stop command just to no-op.
+        if not self.speech_running:
+            return False
         async with self._speech_lock:
-            if self.active_speech_sessions > 0:
+            if not self.speech_running or self.active_speech_sessions > 0:
                 return False
             try:
                 await self._run(self.cfg.speech_stop_command, self.cfg.speech_command_timeout)
@@ -55,18 +68,43 @@ class SpeechMixin:
                 return False
 
 
-async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
-    """Poll the speech server TCP port until it accepts connections or times out."""
+def _speech_endpoint(url: str) -> tuple[str, int]:
+    """TCP host and port of a speech backend URL."""
     from urllib.parse import urlsplit
     parts = urlsplit(url)
     host = parts.hostname or ""
     port = parts.port or (443 if parts.scheme == "wss" else 80)
+    return host, port
+
+
+async def _speech_port_open(url: str, timeout: float = 1.0) -> bool:
+    """Cheap TCP probe: is the speech server already listening on its port?"""
+    host, port = _speech_endpoint(url)
+    if not host:
+        return False
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout)
+    except (OSError, TimeoutError):
+        return False
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
+    return True
+
+
+async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
+    """Poll the speech server TCP port until it accepts connections or times out."""
+    host, port = _speech_endpoint(url)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             _, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port), timeout=2.0)
             writer.close()
+            # Drain the close handshake so the probe does not leak a buffer.
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
             return True
         except Exception:
             pass
