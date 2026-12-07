@@ -145,6 +145,15 @@ class Config:
     low_can_wake: bool = True
     low_models: set[str] = field(default_factory=set)
 
+    # Affinite modele (anti-thrashing llama-swap) : dans une meme classe de
+    # priorite, servir d'abord les requetes qui visent le modele deja charge en
+    # VRAM, plutot que d'en declencher un rechargement disque de 20-60 s. `high`
+    # reste strictement prioritaire sur `low`. `affinity_max_skips` borne le
+    # reordonnancement (anti-famine) : apres autant d'admissions qui ont double
+    # la plus ancienne requete de la classe, celle-ci passe quoi qu'il en coute.
+    model_affinity: bool = True
+    affinity_max_skips: int = 3
+
     # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
     # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
     # ou pendant une fenetre de batch. Vide = toujours ouvert (compatibilite).
@@ -267,6 +276,10 @@ class Config:
             c.park_timeout = resolved_park_timeout
         c.low_can_wake = bool(q.get("low_can_wake", c.low_can_wake))
         c.low_models = set(q.get("low_models", []))
+        c.model_affinity = bool(q.get("model_affinity", c.model_affinity))
+        # 0 n'aurait plus d'anti-famine du tout : la plus ancienne requete de la
+        # classe pourrait attendre indefiniment derriere les requetes affines.
+        c.affinity_max_skips = max(1, int(q.get("affinity_max_skips", c.affinity_max_skips)))
 
         c.low_allowed_hours = _parse_time_windows(q.get("low_allowed_hours", []))
         c.low_allow_when_awake = bool(q.get("low_allow_when_awake", c.low_allow_when_awake))

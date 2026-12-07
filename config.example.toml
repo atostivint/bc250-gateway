@@ -41,6 +41,19 @@ low_can_wake = true
 # (sauf si le client envoie explicitement X-BC250-Priority: high).
 low_models = []
 
+# Affinité modèle (anti-thrashing llama-swap). llama-swap ne tient qu'un modèle
+# en VRAM : servir une requête qui vise un autre modèle coûte 20 à 60 s de
+# rechargement disque. À true, la file sert d'abord, *dans une même classe de
+# priorité*, les requêtes qui visent le modèle déjà chargé (high reste
+# strictement prioritaire sur low). Sans effet tant que l'appelant ne nomme pas
+# le modèle de la requête, et sans objet avec backend_slots = 0.
+model_affinity = true
+# Anti-famine (aging) : nombre d'admissions qui peuvent doubler la plus ancienne
+# requête de la classe avant qu'elle ne passe, quel que soit le swap à payer.
+# 1 = réordonner au plus une fois entre deux requêtes dans l'ordre d'arrivée ;
+# une valeur plus grande favorise l'affinité, une valeur plus petite la fairness.
+affinity_max_skips = 3
+
 # Hors-pointe : la priorité basse n'entre qu'en fenêtre horaire (heure locale de
 # la passerelle). Format "HH:MM-HH:MM" ; "22:00-06:00" passe minuit. Liste
 # vide = toujours ouvert (comportement historique).
