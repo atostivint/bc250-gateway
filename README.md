@@ -116,6 +116,9 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[queue] park_timeout` | seconds a low request may wait for a slot before a `429` with `Retry-After: 5` (default `120`). `0` means wait forever — but it is floored to `1` as soon as `backend_slots > 0` and a low client or a `low_models` entry is declared, because such a request would otherwise pin the node awake |
 | `[queue] low_can_wake` | whether low-priority work may wake a sleeping node (default `true`; `false` = only ride an awake one, since a wake costs the idle draw) |
 | `[queue] low_models` | model IDs treated as `"low"` priority unless `X-BC250-Priority: high` is sent |
+| `[queue] model_affinity` | serve the model already in VRAM first, *inside one priority class*, instead of paying a 20-60 s reload (default `true`; only acts when the request names its model) |
+| `[queue] affinity_max_skips` | how many grants may pass over the oldest waiting request of a class before it goes next whatever the swap costs (default `3`, minimum `1`: anti-starvation) |
+| `[queue] model_slots` | **opt-in** concurrency per model, as a table: `model_slots = { "qwen3-32b" = 2 }` lets that one model hold two slots at once (every other model keeps one). Declare a model only where the backend really serves it with `--parallel N`; empty (default) leaves admission global, and nothing is ever run in parallel on a guess. While a model holds slots, no other model is admitted: its slots have to drain first |
 | `[queue] low_allowed_hours` | windows (`["22:00-06:00"]`, `"HH:MM-HH:MM"`, midnight wrap allowed) when `low` work may run; empty = always (default) |
 | `[queue] low_allow_when_awake` | accept `low` work immediately whenever the node is already `ready` (default `true`) |
 | `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`, and a failed lookup is cached for the same delay before falling back to `low_allowed_hours`) |
@@ -182,6 +185,37 @@ token), kept free of credentials: read them from the environment.
 **Do not run a second idle detector on the machine itself.** Two actors fighting
 over sleep end with a plug cut under a running OS. This gateway is the single
 owner because it sees the real traffic.
+
+### Per-model slots (opt-in)
+
+llama-swap keeps one model in VRAM, so admission is global by default: a slot is
+a slot, and a model never gets two requests at once. Some models are started
+upstream with `--parallel N`, meaning the server itself can run `N` requests of
+*that* model concurrently; for those, and only those, the gateway can hand out
+`N` slots:
+
+```toml
+[queue]
+backend_slots = 2
+# Only qwen3-32b runs with --parallel 2 on the card (bc250-ansible):
+# declare it here, and nowhere else.
+model_slots = { "qwen3-32b" = 2 }
+```
+
+What it does, and does not:
+
+- **nothing is parallel by default.** An empty table (the default) leaves the
+  queue exactly as it was: a global slot count, one request per model at a time.
+- **a model with no entry keeps one slot**, even when `backend_slots` is larger,
+  so a wide global limit can never start two requests of a model that was not
+  started with `--parallel`.
+- **the slots of the model currently running drain first.** No other model is
+  admitted while one holds slots: that drain is the swap, and paying it only
+  once is what `model_affinity` is for.
+- **`affinity_max_skips` still bounds it.** After that many grants the gateway
+  stops refilling the busy model on purpose, lets it drain and serves the oldest
+  request of the queue, so a model with a steady stream of requests cannot hold
+  the slots forever.
 
 ## Endpoints
 
