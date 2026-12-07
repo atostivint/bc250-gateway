@@ -21,10 +21,13 @@ import asyncio
 import sys
 from pathlib import Path
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import config
 import gateway
+import proxy
 import scheduler
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +52,14 @@ def _make_gateway(slot_limit: int = 0, model_slots: dict[str, int] | None = None
                                         model_slots=model_slots or {}, **kwargs))
     gw.state = "ready"
     return gw
+
+
+def _sse_handler(body: bytes = b'data: {"ok":1}\n\ndata: [DONE]\n\n'):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=httpx.ByteStream(body))
+
+    return handler
 
 
 # --------------------------------------------------------------------------- #
@@ -99,6 +110,19 @@ def test_from_config_carries_model_slots_and_affinity(tmp_path: Path) -> None:
     assert built.model_affinity is False
     assert built.affinity_max_skips == 1
     assert built.per_model_slots is True
+
+
+async def test_gateway_builds_its_scheduler_from_config() -> None:
+    """The O5 knobs must reach the live scheduler, not just the dataclass."""
+    gw = _make_gateway(slot_limit=2, model_slots={"qwen3-32b": 2},
+                       model_affinity=False, affinity_max_skips=1)
+    try:
+        assert gw.sched.model_affinity is False
+        assert gw.sched.affinity_max_skips == 1
+        assert gw.sched.model_slots == {"qwen3-32b": 2}
+        assert gw.sched.per_model_slots is True
+    finally:
+        await gw._client.aclose()
 
 
 # --------------------------------------------------------------------------- #
@@ -279,3 +303,93 @@ async def test_a_request_without_a_model_keeps_one_slot_in_per_model_mode() -> N
     assert sched.running_by_model() == {}
 
 
+# --------------------------------------------------------------------------- #
+# production wiring (proxy -> scheduler)
+# --------------------------------------------------------------------------- #
+async def test_stream_admission_passes_the_requested_model() -> None:
+    gw = _make_gateway(slot_limit=2, model_slots={"A": 2})
+    seen: list[str | None] = []
+    real = gw.sched.acquire
+
+    async def spy(priority: str, model: str | None = None) -> scheduler.Ticket:
+        seen.append(model)
+        return await real(priority, model=model)
+
+    gw.sched.acquire = spy                      # type: ignore[method-assign]
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(_sse_handler()))
+    try:
+        async for _chunk in proxy._admit_then_stream(
+                gw, "high", "POST", "http://backend/v1/chat/completions", {}, b"{}",
+                model="A"):
+            pass
+    finally:
+        await gw._client.aclose()
+    assert seen == ["A"]
+    # The backend answered, so it holds "A": the affinity can aim the next grant.
+    assert gw.sched.loaded_model == "A"
+    assert gw.sched.running_by_model() == {}
+
+
+async def test_plain_request_passes_the_model_and_records_it() -> None:
+    gw = _make_gateway(slot_limit=2, model_slots={"A": 2})
+    seen: list[str | None] = []
+    noted: list[str | None] = []
+    real = gw.sched.acquire
+    real_note = gw.sched.note_loaded_model
+
+    async def spy(priority: str, model: str | None = None) -> scheduler.Ticket:
+        seen.append(model)
+        return await real(priority, model=model)
+
+    def note_spy(model: str | None) -> None:
+        noted.append(model)
+        real_note(model)
+
+    gw.sched.acquire = spy                      # type: ignore[method-assign]
+    gw.sched.note_loaded_model = note_spy       # type: ignore[method-assign]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "ok", "choices": []})
+
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = gateway.build_app(gw)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway") as client:
+            response = await client.post("/v1/chat/completions",
+                                         json={"model": "A", "messages": []})
+    finally:
+        await gw._client.aclose()
+    assert response.status_code == 200, response.text
+    assert seen == ["A"]
+    assert noted == ["A"], "the backend confirmed the model: the queue must know"
+    assert gw.sched.loaded_model == "A"
+    assert gw.sched.running_by_model() == {}
+
+
+async def test_a_failed_request_does_not_confirm_the_loaded_model() -> None:
+    gw = _make_gateway(slot_limit=2, model_slots={"A": 2})
+    noted: list[str | None] = []
+    real_note = gw.sched.note_loaded_model
+
+    def note_spy(model: str | None) -> None:
+        noted.append(model)
+        real_note(model)
+
+    gw.sched.note_loaded_model = note_spy       # type: ignore[method-assign]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = gateway.build_app(gw)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway") as client:
+            response = await client.post("/v1/chat/completions",
+                                         json={"model": "A", "messages": []})
+    finally:
+        await gw._client.aclose()
+    assert response.status_code == 500, response.text
+    assert noted == [], "a failed request proves nothing about the loaded model"
+    assert gw.sched.running_by_model() == {}
