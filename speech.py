@@ -1,0 +1,173 @@
+"""On-demand speech-to-speech server and the OpenAI Realtime bridge."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
+
+from power import PowerError
+
+if TYPE_CHECKING:
+    from gateway import Gateway
+
+LOG = logging.getLogger("bc250-gateway")
+
+
+class SpeechMixin:
+    """Starts and stops the speech backend on demand."""
+
+    async def ensure_speech_started(self) -> bool:
+        """Start the remote speech-to-speech service on demand when configured."""
+        self.last_speech_activity = time.monotonic()
+        if not self.cfg.speech_start_command:
+            return True
+        async with self._speech_lock:
+            try:
+                await self._run(self.cfg.speech_start_command, self.cfg.speech_command_timeout)
+                self.speech_running = True
+                self.last_speech_activity = time.monotonic()
+                return True
+            except PowerError as exc:
+                LOG.warning("speech start command failed: %s", exc)
+                return False
+
+    async def stop_speech_if_running(self, reason: str) -> bool:
+        """Stop the remote speech-to-speech service if idle and no session is active."""
+        if not self.cfg.speech_stop_command or self.active_speech_sessions > 0:
+            return False
+        async with self._speech_lock:
+            if self.active_speech_sessions > 0:
+                return False
+            try:
+                await self._run(self.cfg.speech_stop_command, self.cfg.speech_command_timeout)
+                self.speech_running = False
+                LOG.info("stopped speech server (%s)", reason)
+                return True
+            except PowerError as exc:
+                LOG.warning("speech stop command failed (%s): %s", reason, exc)
+                return False
+
+
+async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
+    """Poll the speech server TCP port until it accepts connections or times out."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "wss" else 80)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), timeout=2.0)
+            writer.close()
+            return True
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+    return False
+
+
+async def _bridge_realtime(gw: Gateway, client: WebSocket, upstream: Any) -> None:
+    """Pump frames both ways. Either side ending closes the whole call."""
+    async def client_to_upstream() -> None:
+        while True:
+            message = await client.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            text = message.get("text")
+            data = message.get("bytes")
+            if text is not None:
+                await upstream.send(text)
+            elif data is not None:
+                await upstream.send(data)
+
+    async def upstream_to_client() -> None:
+        async for message in upstream:
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            if isinstance(message, str):
+                await client.send_text(message)
+            else:
+                await client.send_bytes(message)
+
+    tasks = [asyncio.create_task(client_to_upstream()),
+             asyncio.create_task(upstream_to_client())]
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc and not isinstance(exc, (WebSocketDisconnect, ConnectionClosed)):
+                LOG.warning("speech bridge leg failed: %s", exc)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+
+def install_realtime(app: FastAPI, gw: Gateway,
+                     authorized_headers: Callable[[Any], bool]) -> None:
+    cfg = gw.cfg
+
+    # -- Realtime (WebSocket) surface --------------------------------------- #
+    @app.websocket("/v1/realtime")
+    async def realtime(websocket: WebSocket) -> None:
+        """Bridge OpenAI Realtime WebSocket to the speech-to-speech server."""
+        if not authorized_headers(websocket.headers):
+            await websocket.close(code=1008, reason="unauthorized")
+            return
+        if not cfg.speech_url:
+            await websocket.close(code=1012, reason="speech backend not configured")
+            return
+
+        gw.note_request("high")
+        if gw.state != "ready" and not await gw.ensure_ready():
+            await websocket.close(code=1013, reason="backend unavailable")
+            return
+
+        await gw.ensure_speech_started()
+        gw.note_request("high")
+        if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
+            await websocket.close(code=1013, reason="speech backend not ready")
+            return
+
+        gw.note_request("high")
+        gw.last_speech_activity = time.monotonic()
+        gw.active_requests += 1
+        gw.active_speech_sessions += 1
+        try:
+            await websocket.accept()
+            url = f"{cfg.speech_url}/v1/realtime"
+            if websocket.url.query:
+                url += "?" + websocket.url.query
+            LOG.info("speech bridge: %s <- %s", url, websocket.client)
+            try:
+                async with ws_connect(url, open_timeout=30.0, max_size=8 * 1024 * 1024) as upstream:
+                    await _bridge_realtime(gw, websocket, upstream)
+            except (ConnectionClosed, WebSocketDisconnect):
+                pass
+            except Exception as exc:
+                LOG.warning("speech bridge error: %s", exc)
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011, reason="speech backend error")
+        finally:
+            now = time.monotonic()
+            gw.last_real_request = now
+            gw.last_high_request = now
+            gw.last_speech_activity = now
+            gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
+            gw.active_requests = max(0, gw.active_requests - 1)
