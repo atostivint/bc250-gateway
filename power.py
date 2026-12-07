@@ -13,6 +13,18 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger("bc250-gateway")
 
+# Wake polling starts tight -- a node that was just powered on answers within a
+# second or two -- then backs off to cfg.poll_interval so a long cold start does
+# not hammer /health for three minutes.
+WAKE_POLL_START_S = 0.5
+# Slice of every shutdown wait: short enough that an incoming high-priority
+# request cancels the poweroff in well under a second, long enough to stay free.
+SHUTDOWN_WAIT_SLICE_S = 0.5
+# Upper bound on how long the keep-awake cache may trust an unchanged stat():
+# an external writer whose rewrite lands in the same filesystem timestamp tick
+# would otherwise be invisible for the rest of the process's life.
+KEEP_AWAKE_CACHE_MAX_AGE_S = 60.0
+
 
 class PowerError(RuntimeError):
     pass
@@ -29,6 +41,12 @@ def wake_failure_payload(gw: Gateway) -> dict[str, Any]:
 
 class PowerMixin:
     """Sleep/wake state machine, health probe and idle shutdown."""
+
+    # Cache of (stat key, flag, read time) for the keep-awake file: keep_awake()
+    # then costs one stat() instead of a read on every monitor tick.
+    _keep_awake_file_cache: tuple[tuple[int, int] | None, bool, float] = (None, False, 0.0)
+    # monotonic() at which the in-flight shutdown claimed the state machine.
+    _sleep_started_at: float = 0.0
 
     async def healthy(self) -> bool:
         try:
@@ -47,20 +65,41 @@ class PowerMixin:
             "backend error in %s (%s) -> %s",
             where, exc, "still up, staying ready" if alive else "unreachable, asleep",
         )
-        if alive:
-            self.state = "ready"
-            self.last_real_request = time.monotonic()
-        else:
-            self.state = "asleep"
-            self.speech_running = False
+        # Serialized with the monitor loop and the sleep sequence: this used to
+        # write `state` bare, and could clobber a wake that started meanwhile.
+        async with self._lock:
+            if alive:
+                self.state = "ready"
+                self.last_real_request = time.monotonic()
+            else:
+                self.state = "asleep"
+                self.speech_running = False
 
     def keep_awake(self) -> bool:
+        """Read the keep-awake flag without blocking the event loop.
+
+        The file is re-read only when its stat changes, and set_keep_awake()
+        refreshes the cache directly, so the monitor loop's idle verdict costs a
+        stat() instead of a full read every tick. The entry also ages out, so an
+        external rewrite that does not move the stat still lands within a minute.
+        """
         if self.keep_awake_mem:
             return True
         try:
-            return Path(self.cfg.keepawake_file).read_text().strip() in {"1", "on", "true"}
-        except Exception:
+            st = os.stat(self.cfg.keepawake_file)
+        except OSError:
             return False
+        key = (st.st_mtime_ns, st.st_size)
+        cached_key, cached_value, read_at = self._keep_awake_file_cache
+        now = time.monotonic()
+        if cached_key == key and (now - read_at) < KEEP_AWAKE_CACHE_MAX_AGE_S:
+            return cached_value
+        try:
+            value = Path(self.cfg.keepawake_file).read_text().strip() in {"1", "on", "true"}
+        except OSError:
+            return False
+        self._keep_awake_file_cache = (key, value, now)
+        return value
 
     def set_keep_awake(self, enabled: bool) -> bool:
         """Single write path for the keep-awake flag (admin and maintenance)."""
@@ -71,10 +110,16 @@ class PowerMixin:
             tmp = path.with_suffix(".tmp")
             tmp.write_text("1\n" if enabled else "0\n")
             tmp.replace(path)
-            return True
         except Exception as exc:
             LOG.warning("keep-awake flag not persisted: %s", exc)
             return False
+        try:
+            st = path.stat()
+            self._keep_awake_file_cache = (
+                (st.st_mtime_ns, st.st_size), enabled, time.monotonic())
+        except OSError:
+            self._keep_awake_file_cache = (None, False, 0.0)
+        return True
 
     def maybe_expire_maintenance(self, now_mono: float | None = None) -> bool:
         """Expire from the monitor loop, or lazily when a reader notices."""
@@ -154,10 +199,13 @@ class PowerMixin:
 
     # -- wake --------------------------------------------------------------- #
     async def _poll_until_healthy(self, deadline: float) -> bool:
+        """Poll /health, tight right after power-on and backing off to poll_interval."""
+        interval = min(WAKE_POLL_START_S, self.cfg.poll_interval)
         while time.monotonic() < deadline:
             if await self.healthy():
                 return True
-            await asyncio.sleep(self.cfg.poll_interval)
+            await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            interval = min(interval * 2, self.cfg.poll_interval)
         return False
 
     async def ensure_ready(self) -> bool:
@@ -253,59 +301,184 @@ class PowerMixin:
 
 
     # -- sleep -------------------------------------------------------------- #
+    def _request_since(self, since: float) -> bool:
+        """True when the node is needed again: a request is running or arrived.
+
+        Only a high-priority request cancels a shutdown on its own -- a low one is
+        refused or deferred while the node is asleep, so it cannot keep it awake.
+        """
+        return self.active_requests > 0 or self.last_high_request > since
+
+    async def _end_sleep(self, started: float, state: str, *,
+                         refresh_idle: bool = False,
+                         refresh_ready: bool = True) -> bool:
+        """Compare-and-set the outcome of the shutdown sequence we started.
+
+        Returns False when a wake already claimed the state machine, so the two
+        sequences never overwrite each other's verdict.
+        """
+        async with self._lock:
+            if self.state != "sleeping" or self._sleep_started_at != started:
+                return False
+            self.state = state
+            now = time.monotonic()
+            if refresh_ready and state == "ready":
+                self.ready_since = now
+            if refresh_idle:
+                self.last_real_request = now
+            return True
+
+    async def _sleep_cancelled(self, started: float, timeout: float) -> bool:
+        """Sleep up to `timeout`, waking early when a request cancels the shutdown."""
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return self._request_since(started)
+            await asyncio.sleep(min(SHUTDOWN_WAIT_SLICE_S, left))
+            if self._request_since(started):
+                return True
+
+    async def _wait_until_down(self, started: float) -> str:
+        """Wait for the node to stop answering: 'down', 'up' or 'cancelled'."""
+        deadline = time.monotonic() + self.cfg.down_timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "up"
+            if not await self.healthy():
+                return "down"
+            if await self._sleep_cancelled(started, min(2.0, left)):
+                return "cancelled"
+
+    async def _wait_plug_off_grace(self, started: float) -> str:
+        """Grace before cutting the plug: 'expired', 'answered' or 'cancelled'.
+
+        The wait is sliced instead of one long sleep, so an incoming
+        high-priority request cancels the poweroff within half a second rather
+        than waiting out the whole grace window.
+        """
+        deadline = time.monotonic() + self.cfg.plug_off_grace
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "expired"
+            if await self._sleep_cancelled(started, min(2.0, left)):
+                return "cancelled"
+            if await self.healthy():
+                return "answered"
+
+    async def _may_cut_plug(self, started: float) -> bool:
+        """Take the right to cut the plug, under the same lock as ensure_ready().
+
+        Either the sleep still owns the machine and no request arrived, or the
+        verdict is handed back to 'ready' here -- never after the plug is gone.
+        """
+        async with self._lock:
+            if self.state != "sleeping" or self._sleep_started_at != started:
+                return False
+            if self._request_since(started):
+                self.state = "ready"
+                self.ready_since = time.monotonic()
+                return False
+            return True
+
     async def sleep_backend(self) -> bool:
+        # The idle verdict and the request counter are re-read *under* the lock:
+        # the monitor decides to sleep from an unlocked snapshot, so a request
+        # that parked in between must win over the shutdown.
         async with self._lock:
             if self.state != "ready":
                 return False
-            self.state = "sleeping"
-            if self.cfg.pre_sleep_command and not await self._run_ok(
-                    self.cfg.pre_sleep_command, self.cfg.pre_sleep_timeout):
-                self.last_real_request = time.monotonic()
-                self.ready_since = time.monotonic()
-                self.state = "ready"
-                LOG.info("node is in use, shutdown deferred")
+            if self.active_requests > 0 or not self._idle_expired():
+                LOG.info(
+                    "idle verdict changed while taking the lock (%d active request(s)), "
+                    "not sleeping", self.active_requests,
+                )
                 return False
-            LOG.info("idle %.0fs -> shutting the node down",
-                     time.monotonic() - max(self.last_real_request, self.ready_since))
-            try:
-                if self.cfg.poweroff_command:
-                    await self._run(self.cfg.poweroff_command, 60)
-                deadline = time.monotonic() + self.cfg.down_timeout
-                while time.monotonic() < deadline:
-                    if not await self.healthy():
-                        break
-                    await asyncio.sleep(2)
-                else:
-                    LOG.error("node still healthy after %.0fs; NOT cutting the plug",
-                              self.cfg.down_timeout)
-                    self.state = "ready"
-                    return False
-                down_at = time.monotonic()
-                grace_end = down_at + self.cfg.plug_off_grace
-                while time.monotonic() < grace_end:
-                    await asyncio.sleep(min(2.0, max(0.0, grace_end - time.monotonic())))
-                    if await self.healthy():
-                        LOG.warning(
-                            "node answered again %.0fs into the shutdown grace; NOT cutting "
-                            "the plug (reboot or failed shutdown)",
-                            time.monotonic() - down_at,
-                        )
-                        self.state = "ready"
-                        self.ready_since = time.monotonic()
-                        return False
-                await self._power_off_plug()
+            self.state = "sleeping"
+            self._sleep_started_at = time.monotonic()
+            started = self._sleep_started_at
+
+        # The sequence itself runs *outside* the lock: it lasts minutes, and
+        # ensure_ready()/note_backend_error() must not queue behind it. Every
+        # state write below goes back through the lock as a compare-and-set.
+        if self.cfg.pre_sleep_command and not await self._run_ok(
+                self.cfg.pre_sleep_command, self.cfg.pre_sleep_timeout):
+            await self._end_sleep(started, "ready", refresh_idle=True)
+            LOG.info("node is in use, shutdown deferred")
+            return False
+        if self._request_since(started):
+            await self._end_sleep(started, "ready", refresh_idle=True)
+            LOG.info("request arrived before poweroff; shutdown cancelled")
+            return False
+        LOG.info("idle %.0fs -> shutting the node down",
+                 time.monotonic() - max(self.last_real_request, self.ready_since))
+        try:
+            if self.cfg.poweroff_command:
+                await self._run(self.cfg.poweroff_command, 60)
+            verdict = await self._wait_until_down(started)
+            if verdict == "cancelled":
+                await self._end_sleep(started, "ready", refresh_idle=True)
+                LOG.info("request arrived during shutdown; shutdown cancelled, node kept")
+                return False
+            if verdict == "up":
+                LOG.error("node still healthy after %.0fs; NOT cutting the plug",
+                          self.cfg.down_timeout)
+                await self._end_sleep(started, "ready", refresh_ready=False)
+                return False
+            down_at = time.monotonic()
+            verdict = await self._wait_plug_off_grace(started)
+            if verdict == "cancelled":
+                await self._end_sleep(started, "ready", refresh_idle=True)
+                LOG.info("request arrived %.0fs into the shutdown grace; NOT cutting the plug",
+                         time.monotonic() - down_at)
+                return False
+            if verdict == "answered":
+                LOG.warning(
+                    "node answered again %.0fs into the shutdown grace; NOT cutting "
+                    "the plug (reboot or failed shutdown)",
+                    time.monotonic() - down_at,
+                )
+                await self._end_sleep(started, "ready")
+                return False
+            if not await self._may_cut_plug(started):
+                LOG.info("request claimed the node before plug-off; NOT cutting the plug")
+                return False
+            await self._power_off_plug()
+            if await self._end_sleep(started, "asleep", refresh_ready=False):
                 self.sleeps += 1
                 self.speech_running = False
                 LOG.info("node unreachable for %.0fs, plug off",
                          time.monotonic() - down_at)
-                self.state = "asleep"
-                return True
-            except PowerError as exc:
-                LOG.error("sleep failed: %s", exc)
-                self.state = "ready" if await self.healthy() else "asleep"
-                return False
+            return True
+        except PowerError as exc:
+            LOG.error("sleep failed: %s", exc)
+            await self._end_sleep(started, "ready" if await self.healthy() else "asleep")
+            return False
 
     # -- background --------------------------------------------------------- #
+    async def _set_state(self, state: str, *,
+                         expected: str | set[str] | None = None) -> bool:
+        """Serialize a monitor transition against sleep and wake.
+
+        The state lock makes each write atomic and the `expected` guard keeps the
+        loop from clobbering a state machine that moved under it.
+        """
+        allowed = {expected} if isinstance(expected, str) else expected
+        async with self._lock:
+            if allowed is not None and self.state not in allowed:
+                return False
+            self.state = state
+            return True
+
+    def _sleep_stalled(self) -> bool:
+        """True when a 'sleeping' state outlived any feasible shutdown sequence."""
+        if self.state != "sleeping":
+            return False
+        budget = self.cfg.down_timeout + self.cfg.plug_off_grace + 60.0
+        return (time.monotonic() - self._sleep_started_at) > budget
+
     async def monitor_loop(self) -> None:
         """Notice the node going away, reap idle speech, and enforce idle shutdown."""
         while True:
@@ -318,8 +491,8 @@ class PowerMixin:
                         await asyncio.sleep(2)
                         if not await self.healthy():
                             LOG.warning("backend unreachable -> asleep")
-                            self.state = "asleep"
-                            self.speech_running = False
+                            if await self._set_state("asleep", expected="ready"):
+                                self.speech_running = False
                         continue
                     self.consecutive_wake_failures = 0
                     if (
@@ -333,14 +506,19 @@ class PowerMixin:
                     if self._idle_expired():
                         await self.sleep_backend()
                 elif self.state in {"asleep", "sleeping"}:
-                    self.state = "asleep"
+                    if self.state == "sleeping" and not self._sleep_stalled():
+                        # A shutdown owns the state machine until it lands on
+                        # asleep/ready; reaping it here would race the sequence.
+                        continue
+                    if not await self._set_state("asleep", expected={"asleep", "sleeping"}):
+                        continue
                     self.asleep_ticks += 1
                     if self.asleep_ticks % 4 == 0 and await self.healthy():
                         LOG.warning("state said asleep but the backend answers -> ready")
-                        self.state = "ready"
-                        self.asleep_ticks = 0
-                        self.ready_since = time.monotonic()
-                        self.last_real_request = self.ready_since
+                        if await self._set_state("ready", expected={"asleep", "sleeping"}):
+                            self.asleep_ticks = 0
+                            self.ready_since = time.monotonic()
+                            self.last_real_request = self.ready_since
             except asyncio.CancelledError:
                 raise
             except Exception:
