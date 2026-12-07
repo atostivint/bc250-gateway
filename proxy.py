@@ -17,6 +17,13 @@ from config import apply_reasoning_defaults
 from maintenance import deferred_payload
 from power import wake_failure_payload
 from scheduler import QueueTimeout, Ticket
+from telemetry import (
+    observe_ttft,
+    observe_upstream_duration,
+    record_backend_error,
+    record_request,
+    status_class,
+)
 
 if TYPE_CHECKING:
     from config import Client
@@ -101,7 +108,8 @@ def _tracked(gw: Gateway, agen, priority: str = "high"):
 
 
 async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str, str],
-                           body: bytes, model: str | None = None):
+                           body: bytes, model: str | None = None,
+                           priority: str = "high"):
     """Relay the upstream body, commenting until its first byte lands.
 
     The wait covers both halves of the TTFT: the response headers (llama-swap
@@ -110,6 +118,7 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
     byte what the backend sent.
     """
     started = time.monotonic()
+    status: int | None = None
     cm = gw._client.stream(method, url, headers=headers, content=body,
                            timeout=httpx.Timeout(connect=10.0, read=None,
                                                  write=60.0, pool=5.0))
@@ -119,6 +128,7 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
         async for comment in _loading_ticks(enter, started):
             yield comment
         r = enter.result()
+        status = r.status_code
         if r.status_code >= 400:
             detail = (await r.aread()).decode(errors="replace")
             yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
@@ -131,6 +141,8 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
         first = asyncio.ensure_future(chunks.__anext__())
         async for comment in _loading_ticks(first, started):
             yield comment
+        # The first upstream body byte: that is the TTFT the client feels.
+        observe_ttft(time.monotonic() - started, model=model, priority=priority)
         try:
             yield first.result()
         except StopAsyncIteration:
@@ -141,10 +153,17 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
         failure = exc
     finally:
         await _release_upstream(enter, cm)
+        # End of the exchange, success or failure: how long the backend held us,
+        # and the one admitted request this stream accounts for.
+        observe_upstream_duration(time.monotonic() - started, model=model,
+                                  status_class=status_class(status))
+        record_request(model=model, priority=priority,
+                       status_class=status_class(status))
     if failure is None:              # the stream completed: nothing to report
         return
     # Outside the relay: note_backend_error recycles the client, which must not
     # happen while this stream still holds its response.
+    record_backend_error(where="stream")
     await gw.note_backend_error(failure, "stream")
     yield f"event: error\ndata: {json.dumps({'detail': f'backend error: {failure}'})}\n\n".encode()
 
@@ -157,12 +176,14 @@ async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
         if priority == "low" and not gw.cfg.low_can_wake:
             yield sse_error(low_wake_refusal())
             return
-        async for chunk in _wake_then_stream(gw, method, url, headers, body, model=model):
+        async for chunk in _wake_then_stream(gw, method, url, headers, body, model=model,
+                                             priority=priority):
             yield chunk
         return
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
-    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model):
+    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
+                                        priority=priority):
         yield chunk
 
 
@@ -235,7 +256,8 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
 
 
 async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[str, str],
-                            body: bytes, model: str | None = None):
+                            body: bytes, model: str | None = None,
+                            priority: str = "high"):
     """Emit SSE comments while the machine boots, then the real stream."""
     started = time.monotonic()
     result: dict[str, bool] = {"ok": False}
@@ -247,7 +269,8 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
     yield f": bc250-ready {int(time.monotonic() - started)}s\n\n".encode()
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
-    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model):
+    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
+                                        priority=priority):
         yield chunk
 
 
@@ -333,6 +356,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
         gw.note_request(priority)
         gw.active_requests += 1
         handed_to_stream = False
+        status: int | None = None
         was_ready_at_entry = (gw.state == "ready")
         try:
             fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -398,8 +422,10 @@ def install_proxy(app: FastAPI, gw: Gateway,
                     r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
                                                  timeout=httpx.Timeout(600.0, connect=10.0))
                 except httpx.RequestError as exc:
+                    record_backend_error(where="proxy")
                     await gw.note_backend_error(exc, "proxy")
                     return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
+                status = r.status_code
                 out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
                 if req_model and r.status_code < 400:
                     # A served request means the backend now holds that model in
@@ -416,4 +442,6 @@ def install_proxy(app: FastAPI, gw: Gateway,
         finally:
             gw.note_request(priority)
             if not handed_to_stream:
+                record_request(model=req_model, priority=priority,
+                               status_class=status_class(status))
                 gw.active_requests = max(0, gw.active_requests - 1)

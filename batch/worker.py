@@ -10,6 +10,8 @@ import time
 import uuid
 from typing import Any
 
+from telemetry import record_backend_error, record_batch_item
+
 LOG = logging.getLogger("bc250-gateway.batch")
 
 BATCH_WINDOW_S = 24 * 3600
@@ -209,6 +211,7 @@ class BatchWorkerMixin:
                     await self._release_speech(item)
                     status_code, body = await self._execute_one(item)
                 except Exception as exc:
+                    record_backend_error(where="batch")
                     await self.gw.note_backend_error(exc, "batch")
                     status_code = 502
                     body = {"error": {"message": str(exc)[:500]}}
@@ -217,6 +220,8 @@ class BatchWorkerMixin:
                         self._exit_active()
                     self.gw.note_request("low")
                     self.gw.last_low_request = time.monotonic()
+        record_batch_item(model=self._model_of(item),
+                          status="completed" if status_code == 200 else "failed")
         return {
             "id": "batch_req_" + uuid.uuid4().hex[:16],
             "custom_id": item["custom_id"],
