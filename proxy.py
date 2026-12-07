@@ -101,7 +101,7 @@ def _tracked(gw: Gateway, agen, priority: str = "high"):
 
 
 async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str, str],
-                           body: bytes):
+                           body: bytes, model: str | None = None):
     """Relay the upstream body, commenting until its first byte lands.
 
     The wait covers both halves of the TTFT: the response headers (llama-swap
@@ -123,6 +123,10 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
             detail = (await r.aread()).decode(errors="replace")
             yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
             return
+        # The headers only come back once llama-swap has the model in VRAM: this
+        # is the confirmation the queue's affinity waits for.
+        if model:
+            gw.sched.note_loaded_model(model)
         chunks = r.aiter_raw()
         first = asyncio.ensure_future(chunks.__anext__())
         async for comment in _loading_ticks(first, started):
@@ -158,7 +162,7 @@ async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
         return
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
-    async for chunk in _stream_upstream(gw, method, url, headers, body):
+    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model):
         yield chunk
 
 
@@ -195,7 +199,9 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
     # une requête qui expire dans la file ne boote donc jamais la machine, et
     # park_timeout court depuis l'admission quand la file est active.
     started = time.monotonic()
-    acquire = asyncio.create_task(gw.sched.acquire(priority))
+    # model= drives both halves of the model-aware queue: the affinity reorder
+    # and the per-model slot caps of [queue] model_slots.
+    acquire = asyncio.create_task(gw.sched.acquire(priority, model=model))
     ticket: Ticket | None = None
     try:
         await asyncio.sleep(0)
@@ -241,7 +247,7 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
     yield f": bc250-ready {int(time.monotonic() - started)}s\n\n".encode()
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
-    async for chunk in _stream_upstream(gw, method, url, headers, body):
+    async for chunk in _stream_upstream(gw, method, url, headers, body, model=model):
         yield chunk
 
 
@@ -363,7 +369,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
             ticket: Ticket | None = None
             try:
                 if gw.sched.enabled:
-                    ticket = await gw.sched.acquire(priority)
+                    ticket = await gw.sched.acquire(priority, model=req_model)
             except QueueTimeout as exc:
                 return JSONResponse(
                     {"error": {"message": str(exc), "type": "queue_timeout",
@@ -395,6 +401,11 @@ def install_proxy(app: FastAPI, gw: Gateway,
                     await gw.note_backend_error(exc, "proxy")
                     return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
                 out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
+                if req_model and r.status_code < 400:
+                    # A served request means the backend now holds that model in
+                    # VRAM: the queue can aim its next admission at it instead of
+                    # at whatever it assumed from the previous grant.
+                    gw.sched.note_loaded_model(req_model)
                 if path.startswith("v1/"):
                     out_headers["x-bc250-state"] = "ready" if was_ready_at_entry else "woken"
                     out_headers["x-bc250-wake-ms"] = str(wake_ms)

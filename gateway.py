@@ -189,8 +189,10 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         self.maintenance_deferred_rejects = 0
         self._lock = asyncio.Lock()
         self._speech_lock = asyncio.Lock()
-        self.sched = Scheduler(cfg.backend_slots, cfg.low_slots,
-                               cfg.resolved_park_timeout())
+        # from_config() rather than the bare constructor: [queue] model_affinity,
+        # affinity_max_skips and model_slots are read there, and a scheduler built
+        # without them silently ignores the whole model-aware admission.
+        self.sched = Scheduler.from_config(cfg)
         self._models_cache: dict[str, Any] | None = None
         self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()

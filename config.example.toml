@@ -54,6 +54,16 @@ model_affinity = true
 # une valeur plus grande favorise l'affinité, une valeur plus petite la fairness.
 affinity_max_skips = 3
 
+# Places par modèle (opt-in, table TOML `modèle = N`). VIDE PAR DÉFAUT : aucun
+# modèle n'a droit à plus d'une place et la file se contente de backend_slots.
+# Ne déclarer ici QUE les modèles que llama-swap sert réellement en
+# `--parallel N` côté bc250-ansible : la passerelle leur accorde alors N places
+# simultanées. Ne pas mettre 2 partout : un modèle non déclaré garde une place,
+# même quand backend_slots est plus grand.
+# Tant qu'un modèle tient des places, aucun autre modèle n'entre : ses places
+# doivent se vider d'abord (llama-swap ne tient qu'un modèle en VRAM).
+model_slots = {}                    # ex. : { "qwen3-32b" = 2 }
+
 # Hors-pointe : la priorité basse n'entre qu'en fenêtre horaire (heure locale de
 # la passerelle). Format "HH:MM-HH:MM" ; "22:00-06:00" passe minuit. Liste
 # vide = toujours ouvert (comportement historique).

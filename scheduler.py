@@ -95,6 +95,7 @@ class Ticket:
             return
         sched = self.scheduler
         sched.running[self.priority] = max(0, sched.running[self.priority] - 1)
+        sched._release_model(self.model)
         sched.dispatch()
 
 
@@ -109,24 +110,42 @@ class Scheduler:
     request of the class, that request is served next whatever the swap costs,
     so a non-affine request can never starve. Pass `model` to `acquire()` for the
     affinity to have anything to compare; without it the queue stays plain FIFO.
+
+    `model_slots` is the opt-in half: `{"qwen3-32b": 2}` means the backend
+    serves *that* model with `--parallel 2`, so the queue may hand it two slots
+    at once while every other model keeps one. Between two models nothing is
+    shared: the slots of the model currently running must drain before the next
+    model is admitted, because llama-swap still holds a single model in VRAM.
+    With no entry there, admission stays global (`backend_slots`) and no model
+    is ever run in parallel on the strength of a guess.
     """
 
     def __init__(self, slot_limit: int, low_slots: int, park_timeout: float, *,
                  model_affinity: bool = True, affinity_max_skips: int = 3,
+                 model_slots: dict[str, int] | None = None,
                  clock: Callable[[], float] | None = None) -> None:
         self.slot_limit = max(0, slot_limit)
         self.low_slots = max(1, low_slots)
         self.park_timeout = max(0.0, park_timeout)
         self.model_affinity = bool(model_affinity)
         self.affinity_max_skips = max(1, affinity_max_skips)
+        # Places par modele (opt-in). Vide = la file reste globale, comme avant.
+        self.model_slots: dict[str, int] = {
+            str(model): max(1, int(places))
+            for model, places in (model_slots or {}).items()
+        }
         self.waiting: dict[str, _WaitQueue] = {p: _WaitQueue() for p in PRIORITIES}
         self.running: dict[str, int] = {"high": 0, "low": 0}
         self._lock = asyncio.Lock()
         self._clock = clock or time.monotonic
         # Per class, the parked tickets of one model, so picking an affine ticket
-        # never scans the queue.
-        self._by_model: dict[str, dict[str, _WaitQueue]] = {p: {} for p in PRIORITIES}
+        # never scans the queue. `None` keys the requests that named no model, so
+        # the per-model caps can account for them too.
+        self._by_model: dict[str, dict[str | None, _WaitQueue]] = {p: {} for p in PRIORITIES}
         self._loaded_model: str | None = None
+        # Slots actually held, per model: the drain rule reads this, and a model
+        # is only admitted while its own count stays below its cap.
+        self._running_by_model: dict[str | None, int] = {}
         self._skips: dict[str, int] = {"high": 0, "low": 0}
         self._affine_grants = 0
         self._swap_grants = 0
@@ -143,6 +162,7 @@ class Scheduler:
             float(resolved()) if callable(resolved) else 0.0,
             model_affinity=getattr(cfg, "model_affinity", True),
             affinity_max_skips=getattr(cfg, "affinity_max_skips", 3),
+            model_slots=getattr(cfg, "model_slots", None),
         )
 
     def now(self) -> float:
@@ -161,6 +181,38 @@ class Scheduler:
     def note_loaded_model(self, model: str | None) -> None:
         """Record the model actually loaded, e.g. from the backend's own view."""
         self._loaded_model = model or None
+
+    @property
+    def per_model_slots(self) -> bool:
+        """True when at least one model was granted more than one place.
+
+        Opt-in: until the operator declares a model in `[queue] model_slots`,
+        admission stays exactly what it was — a global slot count — and nothing
+        is ever run in parallel per model.
+        """
+        return bool(self.model_slots) and self.slot_limit > 0
+
+    def model_cap(self, model: str | None) -> int:
+        """How many slots `model` may hold at once, in per-model mode.
+
+        A model without an entry keeps one place: the backend was started
+        without `--parallel` for it, so a second concurrent request would only
+        queue inside llama-swap, holding a gateway slot for nothing.
+        """
+        if model is None:
+            return 1
+        return max(1, self.model_slots.get(model, 1))
+
+    def running_by_model(self) -> dict[str | None, int]:
+        """Slots currently held, per model (diagnostics and tests)."""
+        return dict(self._running_by_model)
+
+    def _release_model(self, model: str | None) -> None:
+        count = self._running_by_model.get(model, 0) - 1
+        if count > 0:
+            self._running_by_model[model] = count
+        else:
+            self._running_by_model.pop(model, None)
 
     def snapshot(self) -> dict[str, int]:
         return {
@@ -242,21 +294,83 @@ class Scheduler:
     def _enqueue(self, ticket: Ticket) -> None:
         ticket.enqueued_at = self.now()
         self.waiting[ticket.priority].append(ticket)
-        if ticket.model is not None:
-            per_model = self._by_model[ticket.priority].setdefault(ticket.model, _WaitQueue())
-            per_model.append(ticket)
+        per_model = self._by_model[ticket.priority].setdefault(ticket.model, _WaitQueue())
+        per_model.append(ticket)
 
     def _forget(self, ticket: Ticket) -> bool:
         """Detach a parked ticket from the FIFO and its model index."""
         removed = self.waiting[ticket.priority].remove(ticket)
-        model = ticket.model
-        if model is not None:
-            per_model = self._by_model[ticket.priority].get(model)
-            if per_model is not None:
-                per_model.remove(ticket)
-                if not per_model:
-                    del self._by_model[ticket.priority][model]
+        per_model = self._by_model[ticket.priority].get(ticket.model)
+        if per_model is not None:
+            per_model.remove(ticket)
+            if not per_model:
+                del self._by_model[ticket.priority][ticket.model]
         return removed
+
+    def _model_admissible(self, ticket: Ticket) -> bool:
+        """May this ticket take a slot without a per-model cap or a drain block?
+
+        Inert outside per-model mode, where admission stays a global count. In
+        per-model mode a ticket only enters while no *other* model holds a slot
+        (the slots of the previous model have to drain first: llama-swap keeps
+        one model in VRAM), and while its own model stays below its cap.
+        """
+        if not self.per_model_slots:
+            return True
+        model = ticket.model
+        for running_model, count in self._running_by_model.items():
+            if count > 0 and running_model != model:
+                return False
+        return self._running_by_model.get(model, 0) < self.model_cap(model)
+
+    def _oldest_admissible(self, priority: str) -> Ticket | None:
+        """Oldest parked ticket of the class that may take a slot right now.
+
+        O(distinct models), never O(parked requests): the per-model index hands
+        out the head of each model's sub-queue directly, which is exactly what a
+        capped or draining model needs (its own free places stay fillable while
+        another model drains, without scanning past it).
+        """
+        best: Ticket | None = None
+        for per_model in self._by_model[priority].values():
+            head = per_model.peek()
+            if head is None or not self._model_admissible(head):
+                continue
+            if best is None or head.enqueued_at < best.enqueued_at:
+                best = head
+        return best
+
+    def _pick_admissible(self, priority: str) -> Ticket | None:
+        """Choose the next ticket of one class, per-model caps included.
+
+        Outside per-model mode this is the plain affinity pick. Once a model is
+        declared in `model_slots`, the model in VRAM keeps its turn while it
+        still has a free place — for at most `affinity_max_skips` grants. After
+        that the queue stops refilling it on purpose: the model has to drain
+        before the next one is admitted, and the oldest request of the class
+        goes first, so a model that keeps its slots busy can never starve the
+        other models' requests.
+        """
+        if not self.per_model_slots:
+            return self._pick(priority)
+        head = self.waiting[priority].peek()
+        if head is None:
+            return None
+        affine = self._affine_head(priority)
+        swap_wanted = affine is not None and affine is not head
+        if swap_wanted and self._skips[priority] >= self.affinity_max_skips:
+            # Aging under per-model caps: refilling the loaded model would hold
+            # the next model off forever, so the drain is what pays the swap. The
+            # budget stays spent until the oldest ticket is actually served,
+            # otherwise the very next dispatch would refill the busy model again.
+            return head if self._model_admissible(head) else None
+        if swap_wanted and self._model_admissible(affine):
+            self._skips[priority] += 1
+            return affine
+        if self._model_admissible(head):
+            self._skips[priority] = 0
+            return head
+        return self._oldest_admissible(priority)
 
     def _affine_head(self, priority: str) -> Ticket | None:
         if not self.model_affinity or self._loaded_model is None:
@@ -296,6 +410,7 @@ class Scheduler:
         self._queue_wait_max_s = max(self._queue_wait_max_s, wait)
         self.running[priority] += 1
         ticket.slot = True
+        self._running_by_model[ticket.model] = self._running_by_model.get(ticket.model, 0) + 1
         if ticket.model is not None:
             if self._loaded_model is not None and ticket.model != self._loaded_model:
                 self._swap_grants += 1
@@ -312,7 +427,7 @@ class Scheduler:
             for priority in PRIORITIES:
                 if not self.waiting[priority] or not self._admissible(priority):
                     continue
-                ticket = self._pick(priority)
+                ticket = self._pick_admissible(priority)
                 if ticket is None:
                     continue
                 if not self._forget(ticket):

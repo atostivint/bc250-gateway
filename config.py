@@ -84,6 +84,39 @@ def _parse_time_windows(raw: Any) -> list[tuple[int, int]]:
     return windows
 
 
+def _parse_model_slots(raw: Any) -> dict[str, int]:
+    """Parse the `[queue] model_slots` table into `model_id -> places`.
+
+    Opt-in by design: an entry only exists where the operator declared that the
+    backend actually serves that model with `--parallel N`, so a gateway never
+    widens concurrency on the strength of a guess. Anything that cannot widen
+    (a value below 2, a non-number) is dropped rather than kept around: a model
+    capped at one place is the default for every model, and announcing it would
+    switch the queue into per-model mode for nothing.
+    """
+    if not isinstance(raw, dict):
+        LOG.warning("[queue] model_slots must be a table (model = places): ignored")
+        return {}
+    slots: dict[str, int] = {}
+    for model, value in raw.items():
+        name = str(model).strip()
+        try:
+            places = int(value)
+        except (TypeError, ValueError):
+            LOG.warning("[queue] model_slots[%s] = %r is not a number: ignored",
+                        name, value)
+            continue
+        if not name:
+            continue
+        if places < 2:
+            LOG.warning("[queue] model_slots[%s] = %d does not widen anything "
+                        "(every model already gets one place): ignored",
+                        name, places)
+            continue
+        slots[name] = places
+    return slots
+
+
 def is_in_time_windows(minute_of_day: int, windows: list[tuple[int, int]]) -> bool:
     """True when the minute is inside a window.
 
@@ -153,6 +186,13 @@ class Config:
     # la plus ancienne requete de la classe, celle-ci passe quoi qu'il en coute.
     model_affinity: bool = True
     affinity_max_skips: int = 3
+
+    # Places par modele, opt-in (voir [queue] model_slots) : `modele = N` dit que
+    # llama-swap tourne en `--parallel N` pour CE modele, et donc que la file peut
+    # lui accorder N places a la fois. Vide (defaut) = aucun modele n'a droit a
+    # plus d'une place et la file se contente de `backend_slots` : rien n'est mis
+    # en parallele sans que l'operateur ne l'ait declare ici.
+    model_slots: dict[str, int] = field(default_factory=dict)
 
     # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
     # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
@@ -280,6 +320,17 @@ class Config:
         # 0 n'aurait plus d'anti-famine du tout : la plus ancienne requete de la
         # classe pourrait attendre indefiniment derriere les requetes affines.
         c.affinity_max_skips = max(1, int(q.get("affinity_max_skips", c.affinity_max_skips)))
+        c.model_slots = _parse_model_slots(q.get("model_slots", {}))
+        if c.model_slots and c.backend_slots <= 0:
+            # Sans file, aucune place n'est comptee : le parallelisme par modele
+            # est inerte, et l'annoncer evite de croire qu'il agit.
+            LOG.warning("[queue] model_slots is set but backend_slots = 0: no "
+                        "admission queue, so the per-model places never apply")
+        elif c.model_slots:
+            over = {m: n for m, n in c.model_slots.items() if n > c.backend_slots}
+            if over:
+                LOG.warning("[queue] model_slots %s exceed backend_slots = %d: "
+                            "the global limit still caps them", over, c.backend_slots)
 
         c.low_allowed_hours = _parse_time_windows(q.get("low_allowed_hours", []))
         c.low_allow_when_awake = bool(q.get("low_allow_when_awake", c.low_allow_when_awake))
