@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import telemetry
 from auth import known_clients
 from maintenance import DEFAULT_TTL_S, MAX_TTL_S
 from models_cache import _prewarm_model
@@ -65,6 +66,8 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
         ),
         "low_retry_after_s": low_retry_s,
         "low_deferred_rejects": gw.low_deferred_rejects,
+        # Bottleneck digest: same series /metrics exposes, with quantiles.
+        "telemetry": telemetry.summary(),
         "clients": known_clients(cfg),
     }
 

@@ -1,9 +1,17 @@
-"""Prometheus text exposition rendering for bc250-gateway."""
+"""Prometheus text exposition rendering for bc250-gateway.
+
+The gateway's own state gauges and counters are rendered here from ``gw``; the
+latency and error series measured at call sites come from ``telemetry`` (see
+telemetry.py) and are appended verbatim, so a new series never needs an edit in
+this file.
+"""
 
 from __future__ import annotations
 
 import time
 from typing import Any
+
+import telemetry
 
 
 def _render_metrics(gw: Any) -> str:
@@ -92,4 +100,7 @@ def _render_metrics(gw: Any) -> str:
             f'bc250_gateway_queue_in_flight{{priority="high"}} {snap["running_high"]}',
             f'bc250_gateway_queue_in_flight{{priority="low"}} {snap["running_low"]}',
         ])
+    # Bottleneck series (ttft, upstream duration, queue wait/timeouts, wake
+    # duration, model switches, per-model requests, backend errors, batch_*).
+    lines.extend(telemetry.render_lines())
     return "\n".join(lines) + "\n"
