@@ -1,0 +1,338 @@
+"""Upstream relaying: catch-all proxy route, SSE keep-alive and streaming."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from auth import low_wake_refusal
+from config import apply_reasoning_defaults
+from maintenance import deferred_payload
+from power import wake_failure_payload
+from scheduler import QueueTimeout, Ticket
+
+if TYPE_CHECKING:
+    from config import Client
+    from gateway import Gateway
+
+LOG = logging.getLogger("bc250-gateway")
+
+
+# headers a proxy must not forward verbatim
+HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "host",
+}
+
+
+def sse_error(payload: dict[str, Any]) -> bytes:
+    """OpenAI-style error as an SSE event: a cut stream must never look complete."""
+    return f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _tracked(gw: Gateway, agen, priority: str = "high"):
+    """Keep idle clock refreshed per streamed chunk and release active_requests on exit."""
+    async def run():
+        try:
+            async for chunk in agen:
+                gw.note_request(priority)
+                yield chunk
+        finally:
+            gw.active_requests = max(0, gw.active_requests - 1)
+            gw.note_request(priority)
+    return run()
+
+
+async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str, str],
+                           body: bytes):
+    try:
+        async with gw._client.stream(method, url, headers=headers, content=body,
+                                     timeout=httpx.Timeout(connect=10.0, read=None,
+                                                           write=60.0, pool=5.0)) as r:
+            if r.status_code >= 400:
+                detail = (await r.aread()).decode(errors="replace")
+                yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
+                return
+            async for chunk in r.aiter_raw():
+                yield chunk
+    except httpx.RequestError as exc:
+        await gw.note_backend_error(exc, "stream")
+        yield f"event: error\ndata: {json.dumps({'detail': f'backend error: {exc}'})}\n\n".encode()
+
+
+async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
+                             headers: dict[str, str], body: bytes,
+                             model: str | None = None):
+    """Relay the stream once a slot is held, waking the node single-flight if needed."""
+    if gw.state != "ready":
+        if priority == "low" and not gw.cfg.low_can_wake:
+            yield sse_error(low_wake_refusal())
+            return
+        async for chunk in _wake_then_stream(gw, method, url, headers, body, model=model):
+            yield chunk
+        return
+    if model and model in gw.cfg.speech_stop_for_models:
+        await gw.stop_speech_if_running(f"model {model}")
+    async for chunk in _stream_upstream(gw, method, url, headers, body):
+        yield chunk
+
+
+async def _wake_comments(gw: Gateway, started: float, result: dict[str, bool]):
+    """Emit ': bc250-waking' comments while the machine boots; sets result['ok']."""
+    yield b": bc250-waking\n\n"
+    wake_task = asyncio.create_task(gw.ensure_ready())
+    state_hint = 5
+    while not wake_task.done():
+        done, _ = await asyncio.wait({wake_task}, timeout=state_hint)
+        if done:
+            break
+        yield f": bc250-waking {int(time.monotonic() - started)}s\n\n".encode()
+        state_hint = min(state_hint + 5, 20)
+    result["ok"] = wake_task.result()
+
+
+async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
+                             headers: dict[str, str], body: bytes,
+                             model: str | None = None):
+    """Wait for an admission ticket, keeping the SSE socket warm while parked."""
+    if not gw.sched.enabled:
+        async for chunk in _stream_when_ready(gw, priority, method, url, headers, body, model=model):
+            yield chunk
+        return
+
+    # Un low que low_can_wake interdit est refusé avant la file, comme en
+    # non-streaming : ni réveil, ni ticket consommé pour rien.
+    if priority == "low" and gw.state != "ready" and not gw.cfg.low_can_wake:
+        yield sse_error(low_wake_refusal())
+        return
+
+    # Le réveil est fait par _stream_when_ready(), une fois le ticket obtenu :
+    # une requête qui expire dans la file ne boote donc jamais la machine, et
+    # park_timeout court depuis l'admission quand la file est active.
+    started = time.monotonic()
+    acquire = asyncio.create_task(gw.sched.acquire(priority))
+    ticket: Ticket | None = None
+    try:
+        await asyncio.sleep(0)
+        if not acquire.done():
+            yield b": bc250-parked\n\n"
+        hint = 5
+        while not acquire.done():
+            done, _ = await asyncio.wait({acquire}, timeout=hint)
+            if done:
+                break
+            yield f": bc250-parked {int(time.monotonic() - started)}s\n\n".encode()
+            hint = min(hint + 5, 20)
+        ticket = acquire.result()
+    except QueueTimeout as exc:
+        yield sse_error({"error": {"message": str(exc), "type": "queue_timeout",
+                                   "priority": priority}})
+        return
+    finally:
+        if acquire.cancelled():
+            pass
+        elif not acquire.done():
+            acquire.cancel()
+        elif ticket is None and acquire.exception() is None:
+            acquire.result().release()
+
+    try:
+        async for chunk in _stream_when_ready(gw, priority, method, url, headers, body, model=model):
+            yield chunk
+    finally:
+        ticket.release()
+
+
+async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[str, str],
+                            body: bytes, model: str | None = None):
+    """Emit SSE comments while the machine boots, then the real stream."""
+    started = time.monotonic()
+    result: dict[str, bool] = {"ok": False}
+    async for chunk in _wake_comments(gw, started, result):
+        yield chunk
+    if not result["ok"]:
+        yield sse_error({"detail": "BC-250 failed to wake"})
+        return
+    yield f": bc250-ready {int(time.monotonic() - started)}s\n\n".encode()
+    if model and model in gw.cfg.speech_stop_for_models:
+        await gw.stop_speech_if_running(f"model {model}")
+    async for chunk in _stream_upstream(gw, method, url, headers, body):
+        yield chunk
+
+
+def install_proxy(app: FastAPI, gw: Gateway,
+                  caller: Callable[[Request], Client | None]) -> None:
+    cfg = gw.cfg
+
+    @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def proxy(path: str, request: Request) -> Response:
+        client = caller(request)
+        if client is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        body = await request.body()
+        payload: Any = None
+        want_stream = False
+        req_model: str | None = None
+        if body:
+            try:
+                payload = json.loads(body)
+                want_stream = bool(payload.get("stream"))
+                if isinstance(payload, dict) and isinstance(payload.get("model"), str):
+                    req_model = payload["model"]
+            except Exception:
+                want_stream = False
+
+        if (
+            path.startswith("v1/")
+            and req_model
+            and not gw.model_known(req_model)
+        ):
+            gw.unknown_model_rejects += 1
+            LOG.warning(
+                "unknown model %r from %s ua=%r xff=%r -> 404 without wake "
+                "(idle clock untouched)",
+                req_model,
+                request.client.host if request.client else "?",
+                request.headers.get("user-agent"),
+                request.headers.get("x-forwarded-for"),
+            )
+            return JSONResponse(
+                {"error": {"message": f"no router for requested model: {req_model}",
+                           "type": "invalid_request_error", "param": "model",
+                           "code": "model_not_found"}},
+                status_code=404,
+                headers={"x-bc250-state": gw.state},
+            )
+
+        no_wake = request.headers.get("x-bc250-no-wake", "").strip().lower() in {"1", "true", "yes"}
+        if path.startswith("v1/") and no_wake and gw.state != "ready":
+            gw.no_wake_rejects += 1
+            return JSONResponse(
+                {"error": {"message": "backend asleep (no-wake requested)",
+                           "type": "backend_asleep"}},
+                status_code=503,
+                headers={"x-bc250-state": gw.state},
+            )
+
+        priority = client.priority
+        if priority == "high" and path.startswith("v1/"):
+            hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
+            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
+                priority = "low"
+
+        if priority == "low" and path.startswith("v1/"):
+            allowed, retry_s, reason = await gw.check_low_admission()
+            if not allowed:
+                gw.low_deferred_rejects += 1
+                LOG.info("low-priority request deferred (%s), retry in %ss", reason, retry_s)
+                if reason == "maintenance":
+                    gw.maintenance.deferred_rejects += 1
+                    gw.maintenance_deferred_rejects += 1
+                return JSONResponse(
+                    deferred_payload(retry_s, reason),
+                    status_code=503,
+                    headers={"retry-after": str(retry_s), "x-bc250-state": gw.state},
+                )
+
+        if apply_reasoning_defaults(gw.cfg, path, payload):
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+
+        gw.requests_by_priority[priority] += 1
+        gw.note_request(priority)
+        gw.active_requests += 1
+        handed_to_stream = False
+        was_ready_at_entry = (gw.state == "ready")
+        try:
+            fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
+            url = f"{cfg.backend_url}/{path}"
+            if request.url.query:
+                url += "?" + request.url.query
+
+            if want_stream:
+                handed_to_stream = True
+                stream_headers = {"cache-control": "no-cache"}
+                if gw.state != "ready":
+                    stream_headers["x-bc250-state"] = gw.state
+                else:
+                    stream_headers["x-bc250-state"] = "ready"
+                    stream_headers["x-bc250-wake-ms"] = "0"
+                return StreamingResponse(
+                    _tracked(gw, _admit_then_stream(gw, priority, request.method, url,
+                                                    fwd_headers, body, req_model),
+                             priority=priority),
+                    media_type="text/event-stream",
+                    headers=stream_headers,
+                )
+
+            wake_ms = 0
+            # Un client low que low_can_wake interdit est refusé tout de suite,
+            # sans réveil et sans passer par la file : c'est le contrat historique.
+            if priority == "low" and gw.state != "ready" and not cfg.low_can_wake:
+                return JSONResponse(low_wake_refusal(), status_code=503)
+
+            # Le réveil vient APRÈS l'admission, pour les deux priorités : une
+            # requête qui finira en QueueTimeout ne doit pas payer un boot à
+            # froid ni garder la carte éveillée. Quand la file est active,
+            # park_timeout court donc depuis l'admission, pas depuis l'arrivée.
+            ticket: Ticket | None = None
+            try:
+                if gw.sched.enabled:
+                    ticket = await gw.sched.acquire(priority)
+            except QueueTimeout as exc:
+                return JSONResponse(
+                    {"error": {"message": str(exc), "type": "queue_timeout",
+                               "priority": priority}},
+                    status_code=429,
+                    headers={"Retry-After": "5"},
+                )
+
+            try:
+                if gw.state == "ready":
+                    ok = True
+                elif priority == "low" and not cfg.low_can_wake:
+                    return JSONResponse(low_wake_refusal(), status_code=503)
+                else:
+                    t_wake = time.monotonic()
+                    ok = await gw.ensure_ready()
+                    wake_ms = int(round((time.monotonic() - t_wake) * 1000))
+
+                if not ok:
+                    return JSONResponse(wake_failure_payload(gw), status_code=503)
+
+                if req_model and req_model in cfg.speech_stop_for_models:
+                    await gw.stop_speech_if_running(f"model {req_model}")
+
+                try:
+                    r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
+                                                 timeout=httpx.Timeout(600.0, connect=10.0))
+                except httpx.RequestError as exc:
+                    await gw.note_backend_error(exc, "proxy")
+                    return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
+                out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
+                if path.startswith("v1/"):
+                    out_headers["x-bc250-state"] = "ready" if was_ready_at_entry else "woken"
+                    out_headers["x-bc250-wake-ms"] = str(wake_ms)
+                return Response(r.content, status_code=r.status_code, headers=out_headers)
+            finally:
+                if ticket is not None:
+                    ticket.release()
+        finally:
+            gw.note_request(priority)
+            if not handed_to_stream:
+                gw.active_requests = max(0, gw.active_requests - 1)
