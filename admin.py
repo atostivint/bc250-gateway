@@ -36,6 +36,7 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
     off_peak, off_peak_source = await gw.is_off_peak(now_mono=now)
     low_ok, low_retry_s, low_reason = await gw.check_low_admission(
         now_mono=now, off_peak=(off_peak, off_peak_source))
+    caller_state = telemetry.caller_snapshot()
     return {
         "state": gw.state,
         "wakes": gw.wakes,
@@ -45,6 +46,14 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
         "maintenance": gw.maintenance.status(),
         "active_requests": gw.active_requests,
         "active_speech_sessions": gw.active_speech_sessions,
+        # Who calls: the ring buffer and the last caller are what the Home
+        # Assistant rest: sensor shows, and what explains a node that never
+        # sleeps. active_calls is the in-flight count, same as active_requests.
+        "active_calls": gw.active_requests,
+        "last_caller": caller_state["last_caller"],
+        "last_model": caller_state["last_model"],
+        "last_request_at": caller_state["last_request_at"],
+        "recent_requests": caller_state["recent_requests"],
         "speech_running": gw.speech_running,
         "idle_for_s": round(now - max(gw.last_real_request, gw.ready_since), 1)
         if gw.state == "ready"
