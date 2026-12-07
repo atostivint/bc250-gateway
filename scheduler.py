@@ -6,6 +6,8 @@ import asyncio
 import time
 from collections.abc import Callable, Iterator
 
+from telemetry import observe_queue_wait, record_model_switch, record_queue_timeout
+
 PRIORITIES = ("high", "low")
 
 
@@ -180,7 +182,10 @@ class Scheduler:
 
     def note_loaded_model(self, model: str | None) -> None:
         """Record the model actually loaded, e.g. from the backend's own view."""
+        previous = self._loaded_model
         self._loaded_model = model or None
+        if self._loaded_model is not None and self._loaded_model != previous:
+            record_model_switch(self._loaded_model)
 
     @property
     def per_model_slots(self) -> bool:
@@ -262,6 +267,7 @@ class Scheduler:
             else:
                 await ticket.future
         except TimeoutError:
+            record_queue_timeout(priority=priority)
             self.drop(ticket)
             raise QueueTimeout(
                 f"no backend slot within {self.park_timeout:g}s for a {priority}-priority request"
@@ -406,6 +412,7 @@ class Scheduler:
         ticket.granted = True
         ticket.granted_at = self.now()
         wait = ticket.queue_wait_s
+        observe_queue_wait(wait, priority=priority)
         self._queue_wait_total_s += wait
         self._queue_wait_max_s = max(self._queue_wait_max_s, wait)
         self.running[priority] += 1

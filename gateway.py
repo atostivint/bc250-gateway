@@ -120,6 +120,7 @@ __all__ = [
     "_parse_time_windows",
     "_prewarm_model",
     "_render_metrics",
+    "_shutdown_app",
     "_stream_upstream",
     "_stream_when_ready",
     "_tracked",
@@ -131,6 +132,7 @@ __all__ = [
     "build_app",
     "build_upstream_client",
     "deferred_payload",
+    "flush_batch_store",
     "install_admin",
     "install_models",
     "install_proxy",
@@ -253,6 +255,35 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
 
 
 # --------------------------------------------------------------------------- #
+# shutdown
+# --------------------------------------------------------------------------- #
+async def flush_batch_store(app: FastAPI) -> None:
+    """Publish the last batch snapshot before the process goes away.
+
+    The store writes metadata in a coalescing background task, so the newest
+    snapshot of a batch may still be in flight at shutdown. A failure here must
+    never take the shutdown down with it: the files on disk are the operator's
+    only record of a lot, but crashing on the way out is worse.
+    """
+    manager = getattr(app.state, "batch_manager", None)
+    if manager is None:
+        return
+    try:
+        await manager.flush_store()
+        LOG.info("batch store flushed on shutdown")
+    except Exception as exc:  # noqa: BLE001 - shutdown never crashes on a flush
+        LOG.warning("batch store flush on shutdown failed: %s", exc)
+
+
+async def _shutdown_app(app: FastAPI, gw: Gateway) -> None:
+    """Everything the FastAPI shutdown event does, in order."""
+    task = getattr(app.state, "monitor", None)
+    if task:
+        task.cancel()
+    await flush_batch_store(app)
+    await gw.recycle_upstream_client("shutdown")
+
+# --------------------------------------------------------------------------- #
 # app
 # --------------------------------------------------------------------------- #
 def build_app(gw: Gateway) -> FastAPI:
@@ -320,10 +351,7 @@ def main() -> int:
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
-        task = getattr(app.state, "monitor", None)
-        if task:
-            task.cancel()
-        await gw.recycle_upstream_client("shutdown")
+        await _shutdown_app(app, gw)
 
     LOG.info("listening on %s:%s -> %s", cfg.listen, cfg.port, cfg.backend_url)
     uvicorn.run(app, host=cfg.listen, port=cfg.port, log_level="warning", access_log=False)

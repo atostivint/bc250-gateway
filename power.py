@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from telemetry import observe_wake_duration
+
 if TYPE_CHECKING:
     from gateway import Gateway
 
@@ -221,6 +223,9 @@ class PowerMixin:
             except PowerError as exc:
                 LOG.error("wake failed: %s", exc)
                 ok = False
+            # The wake is over, whichever way it went: a failed one is a boot
+            # that cost real time too, so both land in the same histogram.
+            observe_wake_duration(max(0.0, time.monotonic() - self.last_wake_at))
             if ok:
                 self.state = "ready"
                 self.ready_since = time.monotonic()
