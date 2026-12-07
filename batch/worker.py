@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -16,6 +17,15 @@ BATCH_WINDOW_S = 24 * 3600
 
 class BatchWorkerMixin:
     """Resumes, replays and finalizes a batch; one upstream call at a time."""
+
+    # Une ligne differee est re-verifiee a ce rythme : un lot cede vite, il ne
+    # bloque pas le noeud en attendant une fenetre.
+    YIELD_S = 0.25
+    # Borne d'un sommeil d'admission, et granularite de la surveillance de
+    # l'etat : un passage a `ready` coupe le sommeil (voir _probe_sleep).
+    PROBE_MIN_S = 1.0
+    PROBE_MAX_S = 60.0
+    READY_POLL_S = 0.25
 
     def _on_done(self, batch_id: str, task: asyncio.Task[None]) -> None:
         self.tasks.pop(batch_id, None)
@@ -39,18 +49,93 @@ class BatchWorkerMixin:
         task.add_done_callback(lambda t, bid=batch_id: self._on_done(bid, t))
 
 
+    # -- priority ----------------------------------------------------------- #
+    @staticmethod
+    def _model_of(item: dict[str, Any]) -> str:
+        """Model a batch line targets; "" when the line does not name one."""
+        body = item.get("body")
+        model = body.get("model") if isinstance(body, dict) else None
+        return model if isinstance(model, str) else ""
+
+    def _high_pressure(self) -> bool:
+        """True while high-priority traffic waits for, or holds, the node.
+
+        Un lot est du travail de fond : une requete interactive passe devant,
+        qu'elle attende un slot ou qu'elle occupe deja la machine. Sans
+        planificateur actif, les requetes en vol sont le seul signal visible.
+        """
+        sched = getattr(self.gw, "sched", None)
+        snapshot = getattr(sched, "snapshot", None)
+        if callable(snapshot) and getattr(sched, "enabled", True):
+            state = snapshot()
+            return bool(state.get("waiting_high") or state.get("running_high"))
+        return getattr(self.gw, "active_requests", 0) > 0
+
+    def _speech_blocked(self, item: dict[str, Any]) -> bool:
+        """True when loading this line's model requires the speech server down."""
+        model = self._model_of(item)
+        models = getattr(getattr(self, "cfg", None), "speech_stop_for_models", ()) or ()
+        return bool(model) and model in models
+
+    def _speech_session_live(self) -> bool:
+        return bool(getattr(self.gw, "active_speech_sessions", 0))
+
+    async def _release_speech(self, item: dict[str, Any]) -> None:
+        """Stop an idle speech server so this line can load its model.
+
+        Meme contrat que le proxy : stop_speech_if_running refuse tant qu'une
+        session est ouverte, donc un lot ne coupe jamais une conversation.
+        """
+        stop = getattr(self.gw, "stop_speech_if_running", None)
+        if not self._speech_blocked(item) or self._speech_session_live() or not callable(stop):
+            return
+        await stop(f"batch model {self._model_of(item)}")
+
+    def _state_marker(self) -> tuple[str, float]:
+        """Etat d'alimentation et son horodatage : un passage a `ready` se voit."""
+        return (
+            str(getattr(self.gw, "state", "")),
+            float(getattr(self.gw, "ready_since", 0.0) or 0.0),
+        )
+
+    async def _probe_sleep(self, retry_s: int, deadline: float) -> None:
+        """Sleep until the next admission probe, not for the whole retry_after.
+
+        Dormir le `retry-after` entier (jusqu'a 60 s) ratait le seul evenement
+        qui rend une ligne admissible sur-le-champ : le backend qui passe a
+        `ready` (`opportunistic`). On surveille l'etat et on re-sonde aussitot.
+        """
+        delay = min(max(self.PROBE_MIN_S, retry_s), self.PROBE_MAX_S)
+        end = min(time.monotonic() + delay, deadline)
+        marker = self._state_marker()
+        while time.monotonic() < end:
+            if self._state_marker() != marker:
+                return
+            await asyncio.sleep(min(self.READY_POLL_S, end - time.monotonic()))
+
     # -- worker ------------------------------------------------------------- #
-    async def _admitted(self, deadline: float) -> bool:
+    async def _admitted(self, deadline: float, item: dict[str, Any] | None = None) -> bool:
         """Wait for the gateway's low-priority window; never bypass it."""
+        item = item or {}
         while time.monotonic() < deadline:
+            if self._speech_blocked(item) and self._speech_session_live():
+                # La conversation occupe le modele que la ligne chargerait.
+                await asyncio.sleep(self.YIELD_S)
+                continue
+            if self._high_pressure():
+                await asyncio.sleep(self.YIELD_S)
+                continue
             allowed, retry_s, _reason = await self.gw.check_low_admission()
             if allowed:
                 return True
-            await asyncio.sleep(min(max(1, retry_s), 60))
+            await self._probe_sleep(retry_s, deadline)
         return False
 
     async def _execute_one(self, item: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        body = json.loads(json.dumps(item["body"]))
+        # Copie profonde : reasoning_fn mute le corps, qui appartient a la ligne
+        # d'entree. Le round-trip json d'avant payait deux serialisations
+        # completes par requete et reecrivait les cles non-chaines.
+        body = copy.deepcopy(item["body"])
         self.reasoning_fn(self.cfg, item["url"].lstrip("/"), body)
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
         headers = {"Content-Type": "application/json", "Connection": "close"}
@@ -118,6 +203,10 @@ class BatchWorkerMixin:
             else:
                 leased = self._enter_active()
                 try:
+                    # Le serveur de parole est arrete ici, hors session ouverte
+                    # (voir _release_speech) : le modele de la ligne doit tenir
+                    # la machine seule.
+                    await self._release_speech(item)
                     status_code, body = await self._execute_one(item)
                 except Exception as exc:
                     await self.gw.note_backend_error(exc, "batch")
@@ -138,6 +227,27 @@ class BatchWorkerMixin:
             },
             "error": None if status_code == 200 else body.get("error"),
         }
+
+    def _replay_plan(self, lines: list[str]) -> list[tuple[int, str]]:
+        """Order the input lines by model, index preserved, custom_id untouched.
+
+        Le fichier arrive dans l'ordre de soumission : un client qui entrelace
+        les modeles faisait payer un rechargement backend entre presque chaque
+        ligne. Grouper par modele rend chaque rechargement utile pour tout le
+        groupe ; `custom_id`, seule cle de rapprochement pour l'appelant, n'est
+        jamais touche. Les lignes invalides passent en dernier : elles ne
+        consomment aucun appel upstream, seulement leur ligne d'erreur.
+        """
+        groups: dict[str, list[int]] = {}
+        malformed: list[int] = []
+        for index, line in enumerate(lines):
+            item, _error = self._parse_line(line, index)
+            if item is None:
+                malformed.append(index)
+            else:
+                groups.setdefault(self._model_of(item), []).append(index)
+        ordered = [index for indexes in groups.values() for index in indexes]
+        return [(index, lines[index]) for index in [*ordered, *malformed]]
 
     async def _run(self, batch_id: str) -> None:
         ev = self._done_events.setdefault(batch_id, asyncio.Event())
@@ -189,7 +299,7 @@ class BatchWorkerMixin:
             malformed = False
             fh = out.open("a", encoding="utf-8")
             try:
-                for index, line in enumerate(lines):
+                for index, line in self._replay_plan(lines):
                     latest = self._load_batch(batch_id)
                     if latest is not None and latest.get("status") == "cancelled":
                         return
@@ -216,7 +326,7 @@ class BatchWorkerMixin:
                     # la fenetre hors pointe bloque l'entree des autres lots
                     # dans cette meme fenetre. Seule l'execution upstream reste
                     # serialisee, ce qui garde active_requests a 1.
-                    admitted = await self._admitted(deadline)
+                    admitted = await self._admitted(deadline, item)
                     async with self._run_lock:
                         row = await self._replay_item(item, admitted)
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
