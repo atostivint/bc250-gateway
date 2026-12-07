@@ -71,6 +71,30 @@ from speech import SpeechMixin, _bridge_realtime, _wait_for_speech, install_real
 
 LOG = logging.getLogger("bc250-gateway")
 
+# Bounded keep-alive pool for the single upstream (llama-swap / llama-server).
+# Non-zero on purpose: during a model swap the gateway hammers /health and
+# /v1/models for 20-60s, and a cold TCP handshake per probe is pure latency on
+# a box that is already busy loading weights. The pool stays small and the
+# idle sockets expire quickly so a swapped-away backend cannot pin descriptors
+# here; the pool is additionally recycled by recycle_upstream_client().
+UPSTREAM_KEEPALIVE_CONNECTIONS = 8
+UPSTREAM_KEEPALIVE_EXPIRY_S = 30.0
+UPSTREAM_MAX_CONNECTIONS = 64
+
+
+def build_upstream_client() -> httpx.AsyncClient:
+    """One pooled client for every upstream call (probes, proxy, batch, speech)."""
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0),
+        limits=httpx.Limits(
+            max_connections=UPSTREAM_MAX_CONNECTIONS,
+            max_keepalive_connections=UPSTREAM_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=UPSTREAM_KEEPALIVE_EXPIRY_S,
+        ),
+        trust_env=False,
+    )
+
+
 __all__ = [
     "ANONYMOUS_CLIENT",
     "DEFAULT_TTL_S",
@@ -79,6 +103,9 @@ __all__ = [
     "LOG",
     "MAX_TTL_S",
     "MIN_LOW_PARK_TIMEOUT_S",
+    "UPSTREAM_KEEPALIVE_CONNECTIONS",
+    "UPSTREAM_KEEPALIVE_EXPIRY_S",
+    "UPSTREAM_MAX_CONNECTIONS",
     "Client",
     "Config",
     "Gateway",
@@ -102,6 +129,7 @@ __all__ = [
     "apply_reasoning_defaults",
     "auth_required",
     "build_app",
+    "build_upstream_client",
     "deferred_payload",
     "install_admin",
     "install_models",
@@ -164,13 +192,54 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         self.sched = Scheduler(cfg.backend_slots, cfg.low_slots,
                                cfg.resolved_park_timeout())
         self._models_cache: dict[str, Any] | None = None
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=5.0),
-            limits=httpx.Limits(max_keepalive_connections=0, max_connections=64),
-            headers={"connection": "close"},
-            trust_env=False,
-        )
+        self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()
+
+    # -- upstream pool ------------------------------------------------------- #
+    def new_upstream_client(self) -> httpx.AsyncClient:
+        """Factory for a pooled upstream client (overridable in tests)."""
+        return build_upstream_client()
+
+    async def recycle_upstream_client(self, reason: str) -> httpx.AsyncClient:
+        """Replace the pooled upstream client and close the old pool explicitly.
+
+        llama-swap tears the backend down between models and sleep_backend()
+        powers the node off, so every socket still sitting in the pool points
+        at a connection that will never answer again. Reusing one costs a full
+        request timeout before the proxy falls back to a fresh connect, which
+        is exactly the stall keep-alive is supposed to remove: drop the pool
+        instead of trusting it.
+
+        The replacement is installed before the old pool is closed, so in-flight
+        requests keep a live client object while their sockets are torn down.
+        """
+        old = self._client
+        self._client = self.new_upstream_client()
+        try:
+            await old.aclose()
+        except (httpx.HTTPError, OSError, RuntimeError) as exc:
+            LOG.debug("upstream pool close after %s failed: %s", reason, exc)
+        LOG.info("upstream keep-alive pool recycled (%s)", reason)
+        return old
+
+    async def note_backend_error(self, exc: Exception, where: str) -> None:
+        """Attribute the transport error to the node, then drop the pool.
+
+        PowerMixin owns the state decision (probe /health before believing the
+        node is gone); this override only adds the recycle, so a node that
+        answers again is never reached through the sockets that just failed.
+        """
+        try:
+            await super().note_backend_error(exc, where)
+        finally:
+            await self.recycle_upstream_client(f"backend error in {where}")
+
+    async def sleep_backend(self) -> bool:
+        """Power the node down, then discard the sockets that pointed at it."""
+        try:
+            return await super().sleep_backend()
+        finally:
+            await self.recycle_upstream_client("sleep")
 
     def note_request(self, priority: str) -> None:
         now = time.monotonic()
@@ -252,6 +321,7 @@ def main() -> int:
         task = getattr(app.state, "monitor", None)
         if task:
             task.cancel()
+        await gw.recycle_upstream_client("shutdown")
 
     LOG.info("listening on %s:%s -> %s", cfg.listen, cfg.port, cfg.backend_url)
     uvicorn.run(app, host=cfg.listen, port=cfg.port, log_level="warning", access_log=False)

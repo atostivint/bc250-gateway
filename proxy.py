@@ -45,6 +45,48 @@ def sse_error(payload: dict[str, Any]) -> bytes:
     return f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
 
 
+# A llama-swap model swap takes 20-60s before the first upstream byte, far past
+# the read timeout most SDKs use on a stream. Comments keep the SSE socket warm
+# without corrupting the body: they start with ':' and clients ignore them.
+LOADING_TICK_S = 5.0
+LOADING_LABEL = "bc250-loading"
+
+
+async def _loading_ticks(fut: asyncio.Future, started: float,
+                         label: str = LOADING_LABEL):
+    """Yield ': <label> Ns' comments for as long as `fut` is still pending.
+
+    Errors raised by `fut` are left in the future: the caller awaits it and
+    decides, so a backend failure still reaches the normal error path.
+    """
+    try:
+        while True:
+            done, _ = await asyncio.wait({fut}, timeout=LOADING_TICK_S)
+            if done:
+                return
+            yield f": {label} {int(time.monotonic() - started)}s\n\n".encode()
+    finally:
+        # The client went away mid-wait: drop the pending read, not the stream.
+        if not fut.done():
+            fut.cancel()
+
+
+async def _release_upstream(enter: asyncio.Future, cm: Any) -> None:
+    """Cancel a pending open, or close the response, exactly once."""
+    if not enter.done():
+        enter.cancel()
+        try:
+            await enter
+        except asyncio.CancelledError:
+            LOG.debug("pending upstream open cancelled on release")
+        except (httpx.HTTPError, RuntimeError) as exc:
+            LOG.debug("upstream open failed on release: %s", exc)
+        return
+    if enter.cancelled() or enter.exception() is not None:
+        return              # the open itself failed: there is no response to close
+    await cm.__aexit__(None, None, None)
+
+
 def _tracked(gw: Gateway, agen, priority: str = "high"):
     """Keep idle clock refreshed per streamed chunk and release active_requests on exit."""
     async def run():
@@ -60,19 +102,47 @@ def _tracked(gw: Gateway, agen, priority: str = "high"):
 
 async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str, str],
                            body: bytes):
+    """Relay the upstream body, commenting until its first byte lands.
+
+    The wait covers both halves of the TTFT: the response headers (llama-swap
+    accepts the socket but answers only once the model is loaded) and the first
+    body chunk. Once real bytes flow the comments stop, so the relay is byte for
+    byte what the backend sent.
+    """
+    started = time.monotonic()
+    cm = gw._client.stream(method, url, headers=headers, content=body,
+                           timeout=httpx.Timeout(connect=10.0, read=None,
+                                                 write=60.0, pool=5.0))
+    enter = asyncio.ensure_future(cm.__aenter__())
+    failure: httpx.RequestError | None = None
     try:
-        async with gw._client.stream(method, url, headers=headers, content=body,
-                                     timeout=httpx.Timeout(connect=10.0, read=None,
-                                                           write=60.0, pool=5.0)) as r:
-            if r.status_code >= 400:
-                detail = (await r.aread()).decode(errors="replace")
-                yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
-                return
-            async for chunk in r.aiter_raw():
-                yield chunk
+        async for comment in _loading_ticks(enter, started):
+            yield comment
+        r = enter.result()
+        if r.status_code >= 400:
+            detail = (await r.aread()).decode(errors="replace")
+            yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
+            return
+        chunks = r.aiter_raw()
+        first = asyncio.ensure_future(chunks.__anext__())
+        async for comment in _loading_ticks(first, started):
+            yield comment
+        try:
+            yield first.result()
+        except StopAsyncIteration:
+            return
+        async for chunk in chunks:
+            yield chunk
     except httpx.RequestError as exc:
-        await gw.note_backend_error(exc, "stream")
-        yield f"event: error\ndata: {json.dumps({'detail': f'backend error: {exc}'})}\n\n".encode()
+        failure = exc
+    finally:
+        await _release_upstream(enter, cm)
+    if failure is None:              # the stream completed: nothing to report
+        return
+    # Outside the relay: note_backend_error recycles the client, which must not
+    # happen while this stream still holds its response.
+    await gw.note_backend_error(failure, "stream")
+    yield f"event: error\ndata: {json.dumps({'detail': f'backend error: {failure}'})}\n\n".encode()
 
 
 async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
