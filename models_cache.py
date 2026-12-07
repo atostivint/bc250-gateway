@@ -1,6 +1,13 @@
-"""On-disk /v1/models cache and the /v1/models endpoint."""
+"""On-disk /v1/models cache and the /v1/models endpoint.
+
+``cfg.models_cache`` keeps the last catalog so that /v1/models can still answer
+while the node sleeps. Each direction touches a file, so the blocking read and
+write go through :func:`asyncio.to_thread`: the disk work happens on a worker
+thread, never on the event loop that serves requests.
+"""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -21,24 +28,51 @@ if TYPE_CHECKING:
 LOG = logging.getLogger("bc250-gateway")
 
 
+def _read_cache_file(path: str) -> dict[str, Any] | None:
+    """Read the catalog from disk (blocking: runs on a worker thread)."""
+    try:
+        return json.loads(Path(path).read_text())
+    except Exception:
+        return None
+
+
+def _write_cache_file(path: str, payload: dict[str, Any]) -> None:
+    """Atomically write the catalog to disk (blocking: worker thread)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(p)
+
+
+def _call_off_loop(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run a blocking callable from synchronous code off the event loop.
+
+    ``Gateway.__init__`` loads the cache before any loop exists, so a private
+    loop drives the ``asyncio.to_thread`` call and the file I/O lands on a
+    worker thread. A synchronous caller that already runs inside a loop cannot
+    yield to that loop, so it calls inline instead of waiting on itself.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(asyncio.to_thread(fn, *args))
+    return fn(*args)
+
+
 class ModelsCacheMixin:
     """Read/write the /v1/models disk cache (served while the node sleeps)."""
 
     # -- small helpers ------------------------------------------------------ #
     def _load_models_cache(self) -> None:
-        try:
-            self._models_cache = json.loads(Path(self.cfg.models_cache).read_text())
-        except Exception:
-            self._models_cache = None
+        """Load the cached catalog from disk, off the event loop."""
+        self._models_cache = _call_off_loop(_read_cache_file, self.cfg.models_cache)
 
-    def _store_models_cache(self, payload: dict[str, Any]) -> None:
+    async def _store_models_cache(self, payload: dict[str, Any]) -> None:
+        """Remember ``payload`` and persist it without blocking the loop."""
         self._models_cache = payload
         try:
-            p = Path(self.cfg.models_cache)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload))
-            tmp.replace(p)
+            await asyncio.to_thread(_write_cache_file, self.cfg.models_cache, payload)
         except Exception as exc:
             LOG.warning("models cache write failed: %s", exc)
 
@@ -68,7 +102,7 @@ def install_models(app: FastAPI, gw: Gateway,
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)
                 if r.status_code == 200:
                     with contextlib.suppress(Exception):
-                        gw._store_models_cache(r.json())
+                        await gw._store_models_cache(r.json())
                     return Response(r.content, status_code=200,
                                     media_type=r.headers.get("content-type", "application/json"))
             except Exception:
@@ -87,7 +121,7 @@ def install_models(app: FastAPI, gw: Gateway,
         if await gw.ensure_ready():
             try:
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)
-                gw._store_models_cache(r.json())
+                await gw._store_models_cache(r.json())
                 return Response(r.content, status_code=200,
                                 media_type=r.headers.get("content-type", "application/json"))
             except Exception as exc:
