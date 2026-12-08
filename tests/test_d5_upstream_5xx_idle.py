@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-import gateway  # noqa: E402
+import gateway
 
 MODEL = "test-model"
 OLD = 3600.0  # the clock is set one hour in the past before each request
@@ -54,7 +54,7 @@ class FakeResponse:
 
 
 class FakeStream:
-    def __init__(self, upstream: "FakeUpstream") -> None:
+    def __init__(self, upstream: FakeUpstream) -> None:
         self._upstream = upstream
 
     async def __aenter__(self) -> FakeResponse:
