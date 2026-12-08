@@ -245,9 +245,19 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         finally:
             await self.recycle_upstream_client("sleep")
 
-    def note_request(self, priority: str) -> None:
+    def note_request(self, priority: str, real: bool = True) -> None:
+        """Account an admitted request; only a served one moves the idle clock.
+
+        ``real=False`` keeps the per-priority timestamps (last_high/last_low)
+        but leaves ``last_real_request`` untouched: the idle clock must only
+        advance when the upstream actually served the request, i.e. a response
+        was received with status < 500. An upstream 5xx, a transport failure
+        before any generation, or a refusal before the upstream call are not
+        real requests and must not keep the node awake (D5).
+        """
         now = time.monotonic()
-        self.last_real_request = now
+        if real:
+            self.last_real_request = now
         if priority == "low":
             self.last_low_request = now
         else:
