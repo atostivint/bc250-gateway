@@ -97,21 +97,27 @@ async def _release_upstream(enter: asyncio.Future, cm: Any) -> None:
 
 
 def _tracked(gw: Gateway, agen, priority: str = "high",
-             trace: RequestTrace | None = None):
+             trace: RequestTrace | None = None,
+             served: dict[str, bool] | None = None):
     """Keep idle clock refreshed per streamed chunk and release active_requests on exit.
 
     Closing the generator is also what closes the request for observability: a
     streamed request is only "done" once its last chunk left, so the trace is
     finished here rather than when the response object was handed back.
+
+    ``served`` is the per-request cell ``_stream_upstream`` flips once the
+    upstream answered with status < 500: only then do the per-chunk notes count
+    as real, so a streamed 5xx or a transport failure never resets the idle
+    clock. ``served=None`` (direct callers) keeps the legacy behaviour.
     """
     async def run():
         try:
             async for chunk in agen:
-                gw.note_request(priority)
+                gw.note_request(priority, real=served is None or served["real"])
                 yield chunk
         finally:
             gw.active_requests = max(0, gw.active_requests - 1)
-            gw.note_request(priority)
+            gw.note_request(priority, real=served is None or served["real"])
             if trace is not None:
                 trace.finish()
     return run()
@@ -120,7 +126,8 @@ def _tracked(gw: Gateway, agen, priority: str = "high",
 async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str, str],
                            body: bytes, model: str | None = None,
                            priority: str = "high",
-                           trace: RequestTrace | None = None):
+                           trace: RequestTrace | None = None,
+                           served: dict[str, bool] | None = None):
     """Relay the upstream body, commenting until its first byte lands.
 
     The wait covers both halves of the TTFT: the response headers (llama-swap
@@ -140,6 +147,11 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
             yield comment
         r = enter.result()
         status = r.status_code
+        if served is not None and r.status_code < 500:
+            # The upstream answered: anything below 500 means it really served
+            # the request (a 4xx still counts — the backend processed it), so
+            # the idle clock is allowed to move. A 5xx does not.
+            served["real"] = True
         if trace is not None:
             trace.note_status(status)
         if r.status_code >= 400:
@@ -187,20 +199,21 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
 async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
                              headers: dict[str, str], body: bytes,
                              model: str | None = None,
-                             trace: RequestTrace | None = None):
+                             trace: RequestTrace | None = None,
+                             served: dict[str, bool] | None = None):
     """Relay the stream once a slot is held, waking the node single-flight if needed."""
     if gw.state != "ready":
         if priority == "low" and not gw.cfg.low_can_wake:
             yield sse_error(low_wake_refusal())
             return
         async for chunk in _wake_then_stream(gw, method, url, headers, body, model=model,
-                                             priority=priority, trace=trace):
+                                             priority=priority, trace=trace, served=served):
             yield chunk
         return
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
     async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
-                                        priority=priority, trace=trace):
+                                        priority=priority, trace=trace, served=served):
         yield chunk
 
 
@@ -221,11 +234,12 @@ async def _wake_comments(gw: Gateway, started: float, result: dict[str, bool]):
 async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
                              headers: dict[str, str], body: bytes,
                              model: str | None = None,
-                             trace: RequestTrace | None = None):
+                             trace: RequestTrace | None = None,
+                             served: dict[str, bool] | None = None):
     """Wait for an admission ticket, keeping the SSE socket warm while parked."""
     if not gw.sched.enabled:
         async for chunk in _stream_when_ready(gw, priority, method, url, headers, body,
-                                              model=model, trace=trace):
+                                              model=model, trace=trace, served=served):
             yield chunk
         return
 
@@ -269,7 +283,7 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
 
     try:
         async for chunk in _stream_when_ready(gw, priority, method, url, headers, body,
-                                              model=model, trace=trace):
+                                              model=model, trace=trace, served=served):
             yield chunk
     finally:
         ticket.release()
@@ -278,7 +292,8 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
 async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[str, str],
                             body: bytes, model: str | None = None,
                             priority: str = "high",
-                            trace: RequestTrace | None = None):
+                            trace: RequestTrace | None = None,
+                            served: dict[str, bool] | None = None):
     """Emit SSE comments while the machine boots, then the real stream."""
     started = time.monotonic()
     result: dict[str, bool] = {"ok": False}
@@ -291,7 +306,7 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
     async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
-                                        priority=priority, trace=trace):
+                                        priority=priority, trace=trace, served=served):
         yield chunk
 
 
@@ -390,7 +405,11 @@ def install_proxy(app: FastAPI, gw: Gateway,
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
         gw.requests_by_priority[priority] += 1
-        gw.note_request(priority)
+        # Admission alone is not a served request: the idle clock moves only
+        # once the upstream answered < 500 (see the finally below and, for
+        # streams, the `served` cell in _stream_upstream). A 5xx, a transport
+        # failure or a pre-upstream refusal must not keep the node awake (D5).
+        gw.note_request(priority, real=False)
         gw.active_requests += 1
         handed_to_stream = False
         status: int | None = None
@@ -403,6 +422,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
 
             if want_stream:
                 handed_to_stream = True
+                served: dict[str, bool] = {"real": False}
                 stream_headers = {"cache-control": "no-cache"}
                 if gw.state != "ready":
                     stream_headers["x-bc250-state"] = gw.state
@@ -412,8 +432,8 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 return StreamingResponse(
                     _tracked(gw, _admit_then_stream(gw, priority, request.method, url,
                                                     fwd_headers, body, req_model,
-                                                    trace=trace),
-                             priority=priority, trace=trace),
+                                                    trace=trace, served=served),
+                             priority=priority, trace=trace, served=served),
                     media_type="text/event-stream",
                     headers=stream_headers,
                 )
@@ -483,7 +503,11 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 if ticket is not None:
                     ticket.release()
         finally:
-            gw.note_request(priority)
+            # The idle clock advances only when the upstream really served the
+            # request: a response was received with status < 500 (a 4xx counts).
+            # 5xx, transport errors (502) and every pre-upstream refusal leave
+            # status None or >= 500 and do not reset it (D5).
+            gw.note_request(priority, real=status is not None and status < 500)
             if not handed_to_stream:
                 record_request(model=req_model, priority=priority,
                                status_class=status_class(status))
