@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect as ws_connect
@@ -208,4 +209,57 @@ def install_realtime(app: FastAPI, gw: Gateway,
             gw.last_high_request = now
             gw.last_speech_activity = now
             gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
+            gw.active_requests = max(0, gw.active_requests - 1)
+
+
+def install_lfm3_realtime(app: FastAPI, gw: Gateway,
+                          authorized_headers: Callable[[Any], bool]) -> None:
+    """Dedicated Realtime WebSocket for the LFM3-Audio preset in llama-swap.
+
+    ``/v1/realtime`` stays reserved for the Conduit speech-to-speech bridge.
+    This route forwards frames untouched to llama-swap's own ``/v1/realtime``
+    with the configured model in the query string, keeping gateway auth and
+    cold-wake semantics.
+    """
+    cfg = gw.cfg
+
+    @app.websocket("/v1/realtime-lfm3")
+    async def realtime_lfm3(websocket: WebSocket) -> None:
+        if not authorized_headers(websocket.headers):
+            await websocket.close(code=1008, reason="unauthorized")
+            return
+        if not cfg.lfm3_realtime_url:
+            await websocket.close(code=1012, reason="lfm3 realtime backend not configured")
+            return
+
+        gw.note_request("high")
+        if gw.state != "ready" and not await gw.ensure_ready():
+            await websocket.close(code=1013, reason="backend unavailable")
+            return
+
+        # Never start an LFM3 session over an idle Conduit speech server;
+        # stop_speech_if_running refuses while a phone call is active.
+        await gw.stop_speech_if_running("lfm3 realtime")
+
+        gw.note_request("high")
+        gw.last_real_request = time.monotonic()
+        gw.active_requests += 1
+        try:
+            await websocket.accept()
+            url = (cfg.lfm3_realtime_url + "/v1/realtime?model="
+                   + quote(cfg.lfm3_realtime_model, safe=""))
+            LOG.info("lfm3 realtime bridge: %s <- %s", url, websocket.client)
+            try:
+                async with ws_connect(url, open_timeout=60.0, max_size=16 * 1024 * 1024) as upstream:
+                    await _bridge_realtime(gw, websocket, upstream)
+            except (ConnectionClosed, WebSocketDisconnect):
+                pass
+            except Exception as exc:
+                LOG.warning("lfm3 realtime bridge error: %s", exc)
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011, reason="lfm3 realtime backend error")
+        finally:
+            now = time.monotonic()
+            gw.last_real_request = now
+            gw.last_high_request = now
             gw.active_requests = max(0, gw.active_requests - 1)

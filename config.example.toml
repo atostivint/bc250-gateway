@@ -141,6 +141,13 @@ command_timeout = 30.0
 idle_timeout = 300.0
 stop_for_models = []
 
+# Route Real-time dédiée au preset LFM3-Audio de llama-swap. /v1/realtime
+# reste réservé au bridge speech-to-speech ci-dessus ; celle-ci écoute sur
+# /v1/realtime-lfm3 et transmet le model dans la query string. Vide = off.
+[realtime_lfm3]
+base_url = "ws://10.0.0.10:8080"
+model = "LFM3-Audio-2B-Q4_K_M"
+
 [wake]
 # argv, sans shell. Sur cette carte la prise EST le bouton power : elle démarre
 # dès que le 12 V arrive, et n'a aucune alimentation de veille pour du WoL.

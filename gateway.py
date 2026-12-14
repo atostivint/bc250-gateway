@@ -67,7 +67,8 @@ from proxy import (
     sse_error,
 )
 from scheduler import QueueTimeout, Scheduler, Ticket
-from speech import SpeechMixin, _bridge_realtime, _wait_for_speech, install_realtime
+from speech import (SpeechMixin, _bridge_realtime, _wait_for_speech, install_lfm3_realtime,
+                    install_realtime)
 
 LOG = logging.getLogger("bc250-gateway")
 
@@ -134,6 +135,7 @@ __all__ = [
     "deferred_payload",
     "flush_batch_store",
     "install_admin",
+    "install_lfm3_realtime",
     "install_models",
     "install_proxy",
     "install_realtime",
@@ -320,6 +322,7 @@ def build_app(gw: Gateway) -> FastAPI:
     install_admin(app, gw, caller)
     install_models(app, gw, caller)
     install_realtime(app, gw, authorized_headers)
+    install_lfm3_realtime(app, gw, authorized_headers)
 
     if cfg.batch_enabled:
         batch_dir = Path(cfg.batch_state_dir) if cfg.batch_state_dir \

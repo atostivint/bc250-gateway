@@ -43,6 +43,8 @@ def main():
     cfg = gwmod.Config()
     cfg.backend_url = "http://127.0.0.1:1"  # dead on purpose: state is forced ready
     cfg.speech_url = f"ws://127.0.0.1:{PORT}"
+    cfg.lfm3_realtime_url = f"ws://127.0.0.1:{PORT}"
+    cfg.lfm3_realtime_model = "LFM3-Audio-2B-Q4_K_M"
     cfg.models_cache = "/tmp/bc250-gateway-test-models.json"
     gw = gwmod.Gateway(cfg)
     gw.state = "ready"
@@ -55,8 +57,14 @@ def main():
             ws.send_bytes(b"\x00\x01audio")
             assert ws.receive_bytes() == b"\x00\x01audio"
 
+        with client.websocket_connect("/v1/realtime-lfm3") as ws:
+            ws.send_text("lfm3 session.update")
+            assert ws.receive_text() == "lfm3 session.update"
+            ws.send_bytes(b"\x00\x01lfm3-audio")
+            assert ws.receive_bytes() == b"\x00\x01lfm3-audio"
+
     assert gw.active_requests == 0, "socket leak: active_requests != 0"
-    print("PASS: realtime bridge forwards text and binary frames, no socket leak")
+    print("PASS: both realtime bridges forward text and binary frames, no socket leak")
 
 
 if __name__ == "__main__":

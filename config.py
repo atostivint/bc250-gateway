@@ -217,6 +217,11 @@ class Config:
     speech_command_timeout: float = 30.0
     speech_idle_timeout: float = 300.0
     speech_stop_for_models: set[str] = field(default_factory=set)
+    # Route Real-time dédiée au preset audio LFM3 de llama-swap. Elle ne
+    # remplace PAS /v1/realtime (réservé au bridge speech-to-speech Conduit).
+    # Vide = route désactivée. http(s) est normalisé en ws(s) comme speech_url.
+    lfm3_realtime_url: str = ""
+    lfm3_realtime_model: str = "LFM3-Audio-2B-Q4_K_M"
 
     health_path: str = "/health"
     health_timeout: float = 3.0
@@ -390,6 +395,14 @@ class Config:
         c.speech_command_timeout = float(sp.get("command_timeout", c.speech_command_timeout))
         c.speech_idle_timeout = max(0.0, float(sp.get("idle_timeout", c.speech_idle_timeout)))
         c.speech_stop_for_models = set(sp.get("stop_for_models", []))
+
+        lf = raw.get("realtime_lfm3", {})
+        c.lfm3_realtime_url = str(lf.get("base_url", c.lfm3_realtime_url) or "").rstrip("/")
+        if c.lfm3_realtime_url.startswith("http://"):
+            c.lfm3_realtime_url = "ws://" + c.lfm3_realtime_url[len("http://"):]
+        elif c.lfm3_realtime_url.startswith("https://"):
+            c.lfm3_realtime_url = "wss://" + c.lfm3_realtime_url[len("https://"):]
+        c.lfm3_realtime_model = str(lf.get("model", c.lfm3_realtime_model))
 
         w = raw.get("wake", {})
         c.wake_command = list(w.get("command", []))
