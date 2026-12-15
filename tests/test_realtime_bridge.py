@@ -5,7 +5,10 @@ Run from the repo root with the pinned requirements installed:
     python3 tests/test_realtime_bridge.py
 """
 import asyncio
+import base64
+import json
 import pathlib
+import struct
 import sys
 import threading
 
@@ -15,6 +18,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import gateway as gwmod  # noqa: E402
 from config import Client  # noqa: E402
+from speech import _Lfm3State  # noqa: E402
 
 PORT = 8791
 _ready = threading.Event()
@@ -88,7 +92,37 @@ def main():
             assert ws.receive_text() == "routed-by-client"
 
     assert gw2.active_requests == 0, "socket leak on routed /v1/realtime"
-    print("PASS: both bridges, explicit route and per-client LFM3 routing on /v1/realtime")
+
+    # LFM3 shim: forced audio output, advertised server_vad, and gateway VAD
+    # auto-commit after speech followed by silence.
+    state = _Lfm3State()
+    state.sample_rate = 16000
+    rewritten, follow = state.prepare_client_text(json.dumps({
+        "type": "session.update",
+        "session": {"output_modalities": ["text"], "audio": {
+            "input": {"format": {"rate": 16000},
+                      "turn_detection": {"type": "server_vad"}}}}}))
+    assert json.loads(rewritten)["session"]["output_modalities"] == ["audio"]
+    assert follow == []
+    created = state.prepare_upstream_text(json.dumps({
+        "type": "session.created",
+        "session": {"audio": {"input": {"turn_detection": None}}}}))
+    assert json.loads(created)["session"]["audio"]["input"]["turn_detection"] == {"type": "server_vad"}
+
+    def pcm_b64(amplitude, frames):
+        return base64.b64encode(struct.pack(
+            f"<{frames}h", *([amplitude, -amplitude] * (frames // 2)))).decode()
+
+    _, follow = state.prepare_client_text(json.dumps({
+        "type": "input_audio_buffer.append", "audio": pcm_b64(2000, 4800)}))
+    assert follow == []
+    _, follow = state.prepare_client_text(json.dumps({
+        "type": "input_audio_buffer.append", "audio": pcm_b64(0, 9600)}))
+    assert len(follow) == 2
+    assert json.loads(follow[0])["type"] == "input_audio_buffer.commit"
+    assert json.loads(follow[1])["response"]["output_modalities"] == ["audio"]
+
+    print("PASS: both bridges, explicit route, per-client routing, LFM3 audio + VAD")
 
 
 if __name__ == "__main__":
