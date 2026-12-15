@@ -79,10 +79,10 @@ def main():
             ws.send_text(json.dumps({"type": "session.update",
                                      "session": {"output_modalities": ["text"]}}))
             echoed = json.loads(ws.receive_text())
-            assert echoed["session"]["output_modalities"] == ["audio"]
+            assert echoed["session"]["output_modalities"] == ["text", "audio"]
             ws.send_text(json.dumps({"type": "response.create"}))
             echoed = json.loads(ws.receive_text())
-            assert echoed["response"]["output_modalities"] == ["audio"]
+            assert echoed["response"]["output_modalities"] == ["text", "audio"]
             ws.send_text("lfm3 session.update")
             assert ws.receive_text() == "lfm3 session.update"
             ws.send_bytes(b"\x00\x01lfm3-audio")
@@ -114,7 +114,7 @@ def main():
         "session": {"output_modalities": ["text"], "audio": {
             "input": {"format": {"rate": 16000},
                       "turn_detection": {"type": "server_vad"}}}}}))
-    assert json.loads(rewritten)["session"]["output_modalities"] == ["audio"]
+    assert json.loads(rewritten)["session"]["output_modalities"] == ["text", "audio"]
     assert follow == []
     created = state.prepare_upstream_text(json.dumps({
         "type": "session.created",
@@ -132,7 +132,7 @@ def main():
         "type": "input_audio_buffer.append", "audio": pcm_b64(0, 9600)}))
     assert len(follow) == 2
     assert json.loads(follow[0])["type"] == "input_audio_buffer.commit"
-    assert json.loads(follow[1])["response"]["output_modalities"] == ["audio"]
+    assert json.loads(follow[1])["response"]["output_modalities"] == ["text", "audio"]
 
     print("PASS: both bridges, explicit route, per-client routing, LFM3 audio + VAD")
 

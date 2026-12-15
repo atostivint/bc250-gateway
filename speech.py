@@ -336,9 +336,9 @@ class _Lfm3State:
             if "turn_detection" in inp:
                 self.turn_detection = inp.get("turn_detection")
             before = session.get("output_modalities")
-            session["output_modalities"] = ["audio"]
+            session["output_modalities"] = ["text", "audio"]
             LOG.info(
-                "lfm3 realtime: client session output_modalities=%r -> ['audio'] "
+                "lfm3 realtime: client session output_modalities=%r -> ['text', 'audio'] "
                 "turn_detection=%s input_rate=%s instructions_chars=%d",
                 before, json.dumps(self.turn_detection), self.sample_rate,
                 len(session.get("instructions") or ""))
@@ -349,13 +349,13 @@ class _Lfm3State:
                 target = {}
                 event["response"] = target
             before = target.get("output_modalities")
-            target["output_modalities"] = ["audio"]
+            target["output_modalities"] = ["text", "audio"]
             self.awaiting = True
             self.speaking = False
             self.speech_s = 0.0
             self.silence_s = 0.0
-            if before != ["audio"]:
-                LOG.info("lfm3 realtime: client response output_modalities=%r -> ['audio']", before)
+            if before != ["text", "audio"]:
+                LOG.info("lfm3 realtime: client response output_modalities=%r -> ['text', 'audio']", before)
             return json.dumps(event, ensure_ascii=False), []
         if kind == "input_audio_buffer.commit":
             self.speaking = False
@@ -371,7 +371,7 @@ class _Lfm3State:
                 follow.append(json.dumps({"type": "input_audio_buffer.commit"}))
                 follow.append(json.dumps({
                     "type": "response.create",
-                    "response": {"output_modalities": ["audio"]}}))
+                    "response": {"output_modalities": ["text", "audio"]}}))
             return text, follow
         return text, []
 
