@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -113,7 +114,8 @@ async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
     return False
 
 
-async def _bridge_realtime(gw: Gateway, client: WebSocket, upstream: Any) -> None:
+async def _bridge_realtime(gw: Gateway, client: WebSocket, upstream: Any,
+                           prepare_text: Callable[[str], str] | None = None) -> None:
     """Pump frames both ways. Either side ending closes the whole call."""
     async def client_to_upstream() -> None:
         while True:
@@ -125,6 +127,8 @@ async def _bridge_realtime(gw: Gateway, client: WebSocket, upstream: Any) -> Non
             text = message.get("text")
             data = message.get("bytes")
             if text is not None:
+                if prepare_text is not None:
+                    text = prepare_text(text)
                 await upstream.send(text)
             elif data is not None:
                 await upstream.send(data)
@@ -218,6 +222,41 @@ def install_realtime(app: FastAPI, gw: Gateway,
             gw.active_requests = max(0, gw.active_requests - 1)
 
 
+def _lfm3_force_audio(text: str) -> str:
+    """Ask LFM3 for spoken output on session.update and response.create.
+
+    Conduit (and the old speech-to-speech server) treats the server as the
+    TTS: it may omit output_modalities or set text-only. LFM3 honours the
+    field literally, so a text-only request is played as silence. Force
+    ["audio"] for the LFM3 bridge and log what the client asked for.
+    """
+    try:
+        event = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if not isinstance(event, dict):
+        return text
+    kind = event.get("type")
+    if kind == "session.update":
+        target = event.get("session")
+        if not isinstance(target, dict):
+            return text
+    elif kind == "response.create":
+        target = event.get("response")
+        if not isinstance(target, dict):
+            target = {}
+            event["response"] = target
+    else:
+        return text
+    before = target.get("output_modalities")
+    target["output_modalities"] = ["audio"]
+    if kind == "session.update":
+        LOG.info("lfm3 realtime: client session output_modalities=%r -> ['audio']", before)
+    elif before != ["audio"]:
+        LOG.info("lfm3 realtime: client response output_modalities=%r -> ['audio']", before)
+    return json.dumps(event, ensure_ascii=False)
+
+
 async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
     """Shared LFM3 bridge, used by both /v1/realtime and /v1/realtime-lfm3."""
     cfg = gw.cfg
@@ -244,7 +283,8 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
         LOG.info("lfm3 realtime bridge: %s <- %s", url, websocket.client)
         try:
             async with ws_connect(url, open_timeout=60.0, max_size=16 * 1024 * 1024) as upstream:
-                await _bridge_realtime(gw, websocket, upstream)
+                await _bridge_realtime(gw, websocket, upstream,
+                                        prepare_text=_lfm3_force_audio)
         except (ConnectionClosed, WebSocketDisconnect):
             pass
         except Exception as exc:

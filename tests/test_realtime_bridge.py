@@ -59,6 +59,14 @@ def main():
             assert ws.receive_bytes() == b"\x00\x01audio"
 
         with client.websocket_connect("/v1/realtime-lfm3") as ws:
+            import json
+            ws.send_text(json.dumps({"type": "session.update",
+                                     "session": {"output_modalities": ["text"]}}))
+            echoed = json.loads(ws.receive_text())
+            assert echoed["session"]["output_modalities"] == ["audio"]
+            ws.send_text(json.dumps({"type": "response.create"}))
+            echoed = json.loads(ws.receive_text())
+            assert echoed["response"]["output_modalities"] == ["audio"]
             ws.send_text("lfm3 session.update")
             assert ws.receive_text() == "lfm3 session.update"
             ws.send_bytes(b"\x00\x01lfm3-audio")
