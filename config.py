@@ -222,6 +222,10 @@ class Config:
     # Vide = route désactivée. http(s) est normalisé en ws(s) comme speech_url.
     lfm3_realtime_url: str = ""
     lfm3_realtime_model: str = "LFM3-Audio-2B-Q4_K_M"
+    # Noms de clients autorisés à joindre LFM3 sur LE endpoint /v1/realtime
+    # historique (utile pour tester depuis Conduit sans changer d'URL). Les
+    # autres clients gardent le bridge speech-to-speech. Vide = aucun.
+    realtime_lfm3_clients: set[str] = field(default_factory=set)
 
     health_path: str = "/health"
     health_timeout: float = 3.0
@@ -403,6 +407,7 @@ class Config:
         elif c.lfm3_realtime_url.startswith("https://"):
             c.lfm3_realtime_url = "wss://" + c.lfm3_realtime_url[len("https://"):]
         c.lfm3_realtime_model = str(lf.get("model", c.lfm3_realtime_model))
+        c.realtime_lfm3_clients = set(lf.get("clients", []))
 
         w = raw.get("wake", {})
         c.wake_command = list(w.get("command", []))

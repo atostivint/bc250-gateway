@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import gateway as gwmod  # noqa: E402
+from config import Client  # noqa: E402
 
 PORT = 8791
 _ready = threading.Event()
@@ -64,7 +65,22 @@ def main():
             assert ws.receive_bytes() == b"\x00\x01lfm3-audio"
 
     assert gw.active_requests == 0, "socket leak: active_requests != 0"
-    print("PASS: both realtime bridges forward text and binary frames, no socket leak")
+
+    # A named client can reach LFM3 on the historical /v1/realtime endpoint,
+    # without changing URL. Other clients keep the Conduit speech bridge.
+    cfg.clients = [Client(name="lfm3-test", key="test-key", priority="high")]
+    cfg.realtime_lfm3_clients = {"lfm3-test"}
+    gw2 = gwmod.Gateway(cfg)
+    gw2.state = "ready"
+    app2 = gwmod.build_app(gw2)
+    with TestClient(app2) as client2:
+        with client2.websocket_connect(
+                "/v1/realtime", headers={"authorization": "Bearer test-key"}) as ws:
+            ws.send_text("routed-by-client")
+            assert ws.receive_text() == "routed-by-client"
+
+    assert gw2.active_requests == 0, "socket leak on routed /v1/realtime"
+    print("PASS: both bridges, explicit route and per-client LFM3 routing on /v1/realtime")
 
 
 if __name__ == "__main__":

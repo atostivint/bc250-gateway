@@ -128,7 +128,7 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[batch] adapter_timeout_s` | how long the adapter waits for the batch it queued before cancelling it and answering a `502` with a diagnostic (default `1800`) |
 | `[batch] adapter_result_timeout_s` | overall bound on the client request waiting for that result (default `86400`, one night: a batch may wait for the whole off-peak window) |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
-| `[realtime_lfm3] base_url` / `model` | optional dedicated Realtime WebSocket on `/v1/realtime-lfm3`, proxied to llama-swap's `/v1/realtime?model=…`; leaves `/v1/realtime` untouched |
+| `[realtime_lfm3] base_url` / `model` | optional dedicated Realtime WebSocket on `/v1/realtime-lfm3`; `clients = [...]` also routes those client names on `/v1/realtime` to LFM3 without an URL change — leaves the Conduit bridge for everyone else |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
 | `[reasoning_defaults] chat_template_disable` | model IDs where the gateway injects `chat_template_kwargs.enable_thinking = false` |

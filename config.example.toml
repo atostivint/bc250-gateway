@@ -147,6 +147,10 @@ stop_for_models = []
 [realtime_lfm3]
 base_url = "ws://10.0.0.10:8080"
 model = "LFM3-Audio-2B-Q4_K_M"
+# Noms de clients ([[gateway.clients]]) autorisés à joindre LFM3 sur
+# /v1/realtime SANS changer d'URL — pratique pour tester depuis Conduit.
+# Les autres clients gardent le bridge speech-to-speech.
+clients = []
 
 [wake]
 # argv, sans shell. Sur cette carte la prise EST le bouton power : elle démarre
