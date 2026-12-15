@@ -30,6 +30,18 @@ async def echo(ws):
         await ws.send(message)
 
 
+class FakeVad:
+    name = "fake-test"
+
+    def feed_int16(self, raw, sample_rate):
+        n = len(raw) // 2
+        if n < 16:
+            return []
+        samples = struct.unpack(f"<{n}h", raw[:n * 2])
+        rms = (sum(s * s for s in samples) / n) ** 0.5
+        return [(n / float(sample_rate), 1.0 if rms >= 600.0 else 0.0)]
+
+
 async def serve():
     server = await websockets.serve(echo, "127.0.0.1", PORT)
     _ready.set()
@@ -95,7 +107,7 @@ def main():
 
     # LFM3 shim: forced audio output, advertised server_vad, and gateway VAD
     # auto-commit after speech followed by silence.
-    state = _Lfm3State()
+    state = _Lfm3State(vad=FakeVad())
     state.sample_rate = 16000
     rewritten, follow = state.prepare_client_text(json.dumps({
         "type": "session.update",

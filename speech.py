@@ -20,6 +20,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from power import PowerError
+from vad import get_vad
 
 if TYPE_CHECKING:
     from gateway import Gateway
@@ -234,11 +235,12 @@ class _Lfm3State:
     """
 
     SPEECH_RMS = 600.0
+    SPEECH_PROB_THRESHOLD = 0.5
     MIN_SPEECH_S = 0.15
     MIN_UTTERANCE_S = 0.25
     SILENCE_S = 0.55
 
-    def __init__(self) -> None:
+    def __init__(self, vad: Any = None, use_default_vad: bool = True) -> None:
         self.turn_detection: Any = {"type": "server_vad"}
         self.sample_rate = 16000
         self.speaking = False
@@ -251,6 +253,33 @@ class _Lfm3State:
         self.upstream_counts: Counter[str] = Counter()
         self.audio_bytes = 0
         self.errors = 0
+        self._vad = vad if vad is not None else (get_vad() if use_default_vad else None)
+        self._vad_failed = False
+
+    def _vad_frames(self, raw: bytes) -> list[tuple[float, float]]:
+        """Return (duration_s, speech_probability) frames from PCM16 bytes."""
+        if self._vad is not None:
+            try:
+                return self._vad.feed_int16(raw, self.sample_rate)
+            except Exception as exc:
+                if not self._vad_failed:
+                    LOG.warning("lfm3 realtime: VAD frame failed, using RMS: %s", exc)
+                    self._vad_failed = True
+                self._vad = None
+        frames: list[tuple[float, float]] = []
+        for offset in range(0, len(raw), 1024):  # 512 samples at 16-bit
+            segment = raw[offset:offset + 1024]
+            samples_n = len(segment) // 2
+            if samples_n < 16:
+                continue
+            samples = array("h")
+            samples.frombytes(segment[:samples_n * 2])
+            if sys.byteorder != "little":
+                samples.byteswap()
+            rms = math.sqrt(sum(s * s for s in samples) / samples_n)
+            frames.append((samples_n / float(self.sample_rate),
+                           1.0 if rms >= self.SPEECH_RMS else 0.0))
+        return frames
 
     def _feed_audio(self, audio_b64: str) -> bool:
         """Track speech/silence; return True when the utterance should commit."""
@@ -260,38 +289,30 @@ class _Lfm3State:
             raw = base64.b64decode(audio_b64)
         except Exception:
             return False
-        samples_n = len(raw) // 2
-        if samples_n < 16:
-            return False
-        samples = array("h")
-        samples.frombytes(raw[:samples_n * 2])
-        if sys.byteorder != "little":
-            samples.byteswap()
-        rms = math.sqrt(sum(s * s for s in samples) / samples_n)
-        duration = samples_n / float(self.sample_rate)
-        if rms >= self.SPEECH_RMS:
-            self.silence_s = 0.0
-            self.speech_s += duration
-            if self.speech_s >= self.MIN_SPEECH_S:
-                self.speaking = True
-            return False
-        if self.speaking:
-            self.silence_s += duration
-            if self.silence_s >= self.SILENCE_S:
-                if self.speech_s >= self.MIN_UTTERANCE_S:
-                    self.last_speech_s = self.speech_s
-                    self.last_silence_s = self.silence_s
+        for duration, probability in self._vad_frames(raw):
+            if probability >= self.SPEECH_PROB_THRESHOLD:
+                self.silence_s = 0.0
+                self.speech_s += duration
+                if self.speech_s >= self.MIN_SPEECH_S:
+                    self.speaking = True
+                continue
+            if self.speaking:
+                self.silence_s += duration
+                if self.silence_s >= self.SILENCE_S:
+                    if self.speech_s >= self.MIN_UTTERANCE_S:
+                        self.last_speech_s = self.speech_s
+                        self.last_silence_s = self.silence_s
+                        self.speaking = False
+                        self.speech_s = 0.0
+                        self.silence_s = 0.0
+                        self.awaiting = True
+                        return True
                     self.speaking = False
                     self.speech_s = 0.0
                     self.silence_s = 0.0
-                    self.awaiting = True
-                    return True
-                self.speaking = False
+            else:
                 self.speech_s = 0.0
                 self.silence_s = 0.0
-        else:
-            self.speech_s = 0.0
-            self.silence_s = 0.0
         return False
 
     def prepare_client_text(self, text: str) -> tuple[str, list[str]]:
@@ -395,6 +416,7 @@ class _Lfm3State:
 
     def summary(self) -> dict[str, Any]:
         return {
+            "vad": getattr(self._vad, "name", "rms") if self._vad is not None else "rms",
             "client_events": dict(self.client_counts),
             "upstream_events": dict(self.upstream_counts),
             "audio_bytes": self.audio_bytes,
