@@ -187,22 +187,30 @@ def install_realtime(app: FastAPI, gw: Gateway,
             return
 
         gw.note_request("high")
-        if gw.state != "ready" and not await gw.ensure_ready():
-            await websocket.close(code=1013, reason="backend unavailable")
-            return
-
-        await gw.ensure_speech_started()
-        gw.note_request("high")
-        if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
-            await websocket.close(code=1013, reason="speech backend not ready")
-            return
-
-        gw.note_request("high")
-        gw.last_speech_activity = time.monotonic()
         gw.active_requests += 1
-        gw.active_speech_sessions += 1
+        speech_session = False
         try:
+            # Accept before the cold start: Conduit's relay gives up when the
+            # WebSocket handshake itself takes more than a few seconds. Holding
+            # an accepted socket lets the client wait while ensure_ready() wakes
+            # the card and starts the speech server.
             await websocket.accept()
+            if gw.state != "ready":
+                LOG.info("speech bridge: holding %s during cold start", websocket.client)
+                if not await gw.ensure_ready():
+                    await websocket.close(code=1013, reason="backend unavailable")
+                    return
+
+            await gw.ensure_speech_started()
+            gw.note_request("high")
+            if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
+                await websocket.close(code=1013, reason="speech backend not ready")
+                return
+
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            gw.active_speech_sessions += 1
+            speech_session = True
             url = f"{cfg.speech_url}/v1/realtime"
             if websocket.url.query:
                 url += "?" + websocket.url.query
@@ -217,11 +225,12 @@ def install_realtime(app: FastAPI, gw: Gateway,
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1011, reason="speech backend error")
         finally:
+            if speech_session:
+                gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
             now = time.monotonic()
             gw.last_real_request = now
             gw.last_high_request = now
             gw.last_speech_activity = now
-            gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
             gw.active_requests = max(0, gw.active_requests - 1)
 
 
@@ -484,19 +493,23 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
         return
 
     gw.note_request("high")
-    if gw.state != "ready" and not await gw.ensure_ready():
-        await websocket.close(code=1013, reason="backend unavailable")
-        return
-
-    # Never start an LFM3 session over an idle Conduit speech server;
-    # stop_speech_if_running refuses while a phone call is active.
-    await gw.stop_speech_if_running("lfm3 realtime")
-
-    gw.note_request("high")
-    gw.last_real_request = time.monotonic()
     gw.active_requests += 1
     try:
+        # Accept immediately, as on the speech bridge: a cold start must not
+        # hold the WebSocket handshake past the client's connect timeout.
         await websocket.accept()
+        if gw.state != "ready":
+            LOG.info("lfm3 realtime: holding %s during cold start", websocket.client)
+            if not await gw.ensure_ready():
+                await websocket.close(code=1013, reason="backend unavailable")
+                return
+
+        # Never start an LFM3 session over an idle Conduit speech server;
+        # stop_speech_if_running refuses while a phone call is active.
+        await gw.stop_speech_if_running("lfm3 realtime")
+
+        gw.note_request("high")
+        gw.last_real_request = time.monotonic()
         url = (cfg.lfm3_realtime_url + "/v1/realtime?model="
                + quote(cfg.lfm3_realtime_model, safe=""))
         LOG.info("lfm3 realtime bridge: %s <- %s", url, websocket.client)
