@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from auth import low_wake_refusal
+from maintenance import defer_if_maintenance, deferred_response
 
 if TYPE_CHECKING:
     from config import Client
@@ -97,6 +98,12 @@ def install_models(app: FastAPI, gw: Gateway,
         client = caller(request)
         if client is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # /v1/models can wake the node when the cache is empty and always
+        # reaches llama-server while awake: it obeys maintenance like any
+        # other /v1 route.
+        retry_s = defer_if_maintenance(gw, client.priority)
+        if retry_s is not None:
+            return deferred_response(retry_s, state=gw.state)
         if gw.state == "ready":
             try:
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)

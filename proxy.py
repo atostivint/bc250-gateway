@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import low_wake_refusal
 from config import apply_reasoning_defaults
-from maintenance import deferred_payload
+from maintenance import defer_if_maintenance, deferred_payload, deferred_response
 from power import wake_failure_payload
 from scheduler import QueueTimeout, Ticket
 from telemetry import (
@@ -345,6 +345,22 @@ def install_proxy(app: FastAPI, gw: Gateway,
             stream=want_stream,
         )
 
+        priority = client.priority
+        if priority == "high" and path.startswith("v1/"):
+            hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
+            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
+                priority = "low"
+        trace.priority = priority
+
+        # Maintenance stops ALL inference, not only low-priority work. This
+        # gate sits before model lookup, no-wake, admission, wake and every
+        # upstream call, so nothing can touch the card during the window.
+        if path.startswith("v1/"):
+            retry_s = defer_if_maintenance(gw, priority)
+            if retry_s is not None:
+                trace.finish(503)
+                return deferred_response(retry_s, "maintenance", gw.state)
+
         if (
             path.startswith("v1/")
             and req_model
@@ -378,13 +394,6 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 status_code=503,
                 headers={"x-bc250-state": gw.state},
             )
-
-        priority = client.priority
-        if priority == "high" and path.startswith("v1/"):
-            hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
-            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
-                priority = "low"
-        trace.priority = priority
 
         if priority == "low" and path.startswith("v1/"):
             allowed, retry_s, reason = await gw.check_low_admission()

@@ -19,6 +19,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
+from maintenance import defer_if_maintenance
 from power import PowerError
 from vad import get_vad
 
@@ -26,6 +27,23 @@ if TYPE_CHECKING:
     from gateway import Gateway
 
 LOG = logging.getLogger("bc250-gateway")
+
+
+async def _maintenance_closes(gw: Any, websocket: WebSocket) -> bool:
+    """Refuse a Realtime socket before any wake or speech/upstream call.
+
+    A WebSocket cannot answer HTTP 503 once upgraded; 1013 (try again later)
+    is the explicit transient refusal for clients that can retry. Accept first
+    so the close code and reason actually reach them.
+    """
+    retry_s = defer_if_maintenance(gw)
+    if retry_s is None:
+        return False
+    reason = f"deferred by maintenance mode (retry in {retry_s}s)"
+    with contextlib.suppress(Exception):
+        await websocket.accept()
+        await websocket.close(code=1013, reason=reason)
+    return True
 
 
 class SpeechMixin:
@@ -176,6 +194,8 @@ def install_realtime(app: FastAPI, gw: Gateway,
         client = resolve_ws_client(websocket.headers)
         if client is None:
             await websocket.close(code=1008, reason="unauthorized")
+            return
+        if await _maintenance_closes(gw, websocket):
             return
         # Conduit can test LFM3 on the historical endpoint simply by using a
         # client name listed in [realtime_lfm3] clients. No URL change needed.
@@ -536,5 +556,7 @@ def install_lfm3_realtime(app: FastAPI, gw: Gateway,
     async def realtime_lfm3(websocket: WebSocket) -> None:
         if resolve_ws_client(websocket.headers) is None:
             await websocket.close(code=1008, reason="unauthorized")
+            return
+        if await _maintenance_closes(gw, websocket):
             return
         await _serve_lfm3_realtime(gw, websocket)

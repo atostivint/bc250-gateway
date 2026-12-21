@@ -12,6 +12,7 @@ value seen before maintenance is restored on release and on expiry.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from fastapi.responses import JSONResponse
 
 DEFAULT_TTL_S = 7200
 MAX_TTL_S = 86400
+
+LOG = logging.getLogger("bc250-gateway")
 
 
 def _iso(ts: float | None) -> str | None:
@@ -100,9 +103,39 @@ def deferred_payload(retry_after_s: int, reason: str = "maintenance") -> dict[st
     return {"error": error, "retry_after_s": retry_after_s}
 
 
-def deferred_response(retry_after_s: int, reason: str = "maintenance") -> JSONResponse:
+def deferred_response(retry_after_s: int, reason: str = "maintenance",
+                      state: str | None = None) -> JSONResponse:
+    headers = {"Retry-After": str(retry_after_s)}
+    if state is not None:
+        headers["x-bc250-state"] = state
     return JSONResponse(
         deferred_payload(retry_after_s, reason),
         status_code=503,
-        headers={"Retry-After": str(retry_after_s)},
+        headers=headers,
     )
+
+
+def defer_if_maintenance(gw: Any, priority: str | None = None) -> int | None:
+    """Refuse a /v1 request while maintenance is active; return retry seconds.
+
+    Call on every path that can wake the card or reach llama-server, BEFORE any
+    wake, scheduler ticket or upstream call. Expiry is checked here too, so a
+    stale flag restores keep-awake and lets the request through.
+
+    ``low_deferred_rejects`` is bumped only for low-priority work: a high
+    request refused by maintenance must not masquerade as an off-peak refusal
+    in /admin/status and /metrics. Realtime has no priority, so it counts only
+    as a maintenance refusal.
+    """
+    now = time.monotonic()
+    gw.maybe_expire_maintenance(now)
+    if not gw.maintenance.enabled:
+        return None
+    retry_s = gw.maintenance.remaining_s(now)
+    gw.maintenance.deferred_rejects += 1
+    gw.maintenance_deferred_rejects += 1
+    if priority == "low":
+        gw.low_deferred_rejects += 1
+    LOG.info("maintenance mode deferred a %s request, retry in %ss",
+             priority or "realtime", retry_s)
+    return retry_s

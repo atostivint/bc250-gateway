@@ -187,6 +187,32 @@ with `Retry-After: 41` and `X-BC250-State`. `/metrics` exposes
 {"duration_s": 1800}` opens a batch slot now, returning the seconds it stays
 open.
 
+### Maintenance mode
+
+`POST /admin/maintenance` (high-priority key required) pauses inference for a
+bounded window:
+
+```json
+{"enabled": true, "reason": "firmware upgrade", "ttl_seconds": 7200}
+```
+
+`reason` is optional free text; `ttl_seconds` defaults to 7200 (2 h) and is
+capped at 86400 (24 h). Send `{"enabled": false}` to release the mode early.
+While it is active **every** `/v1/...` request is refused, high priority and low
+alike: `503`, `Retry-After: <remaining seconds>` and an error body with
+`"type": "maintenance_deferred"`. This covers chat completions, `/v1/models`,
+the Files/Batches API and the Realtime WebSockets (closed with code `1013`,
+`try again later`, before any upstream connection). No wake, scheduler ticket
+or llama-server call happens. The pre-existing keep-awake value is forced on
+for the window and restored on release or TTL expiry; the flag itself lives in
+memory only and is lost if the gateway restarts. `/admin/*`, `/health` and
+`/metrics` stay reachable, so CI can read `/admin/status` and lift the flag.
+
+The state appears under `maintenance` in `GET /admin/status`; `/metrics`
+exposes `bc250_gateway_maintenance` and
+`bc250_gateway_maintenance_deferred_rejects_total`. Refusals are also counted
+in `bc250_gateway_low_deferred_rejects_total` for low-priority requests only.
+
 `bc250-plug` is a small example power command for Home Assistant (webhook or REST
 token), kept free of credentials: read them from the environment.
 
@@ -236,6 +262,7 @@ What it does, and does not:
 | `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision |
 | `POST /admin/wake` / `POST /admin/sleep` | manual control. `POST /admin/wake?model=<id>` also prewarms the model, in the background by default; add `wait=1` (or `{"wait": true}` in the body) to wait for it. The `prewarm` field then reads `started`, `done`, `failed`, `skipped` (already loaded) or `unknown_model` |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
+| `POST /admin/maintenance` | pause all inference for a bounded window; `{"enabled": false}` releases it early (see Maintenance mode) |
 | `POST /admin/off-peak` `{"active": true \| false \| null}` | force low-priority work on/off, or `null` to return to the schedule |
 | `POST /admin/low-batch/open` `{"duration_s": 1800}` | open a batch slot now, for `duration_s` seconds (default 1800) |
 | `POST /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content` | upload, inspect and download a batch input file (`[batch] enabled` only) |
