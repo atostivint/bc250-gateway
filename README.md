@@ -202,7 +202,9 @@ While it is active **every** `/v1/...` request is refused, high priority and low
 alike: `503`, `Retry-After: <remaining seconds>` and an error body with
 `"type": "maintenance_deferred"`. This covers chat completions, `/v1/models`,
 the Files/Batches API and the Realtime WebSockets (closed with code `1013`,
-`try again later`, before any upstream connection). No wake, scheduler ticket
+RFC 6455 "Try Again Later", reason text
+`deferred by maintenance mode (retry in Ns)`, before any upstream connection).
+No wake, scheduler ticket
 or llama-server call happens. The pre-existing keep-awake value is forced on
 for the window and restored on release or TTL expiry; the flag itself lives in
 memory only and is lost if the gateway restarts. `/admin/*`, `/health` and

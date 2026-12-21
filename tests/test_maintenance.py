@@ -335,3 +335,56 @@ def test_realtime_websockets_deferred_during_maintenance() -> None:
         assert gw.maintenance.deferred_rejects == 2
         assert gw.maintenance_deferred_rejects == 2
         assert gw.low_deferred_rejects == 0
+
+
+def test_v1_path_variants_cannot_bypass_maintenance() -> None:
+    with make_mock_app() as (gw, client, seen):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
+
+        # Absolute URLs are required here: TestClient reads "//v1/..." as a
+        # protocol-relative URL (host "v1", path "/chat/...") and would never
+        # send the doubled slash to the gateway.
+        for url in (
+            "http://testserver//v1/chat/completions",
+            "http://testserver/V1/chat/completions",
+            "http://testserver//v1/models",
+            "http://testserver/V1/models",
+        ):
+            if "models" in url:
+                r = client.get(url)
+            else:
+                r = client.post(url, json={"model": "high-model", "messages": []},
+                                headers={"X-BC250-Priority": "high"})
+            assert_deferred(r)
+            assert r.headers["x-bc250-state"] == "ready"
+
+        assert seen == []
+        assert gw.requests_by_priority == {"high": 0, "low": 0}
+        assert gw.low_deferred_rejects == 0
+        assert gw.maintenance.deferred_rejects == 4
+        assert gw.maintenance_deferred_rejects == 4
+        assert gw.unknown_model_rejects == 0
+        assert gw.no_wake_rejects == 0
+        assert gw.wakes == 0
+
+
+def test_v1_path_variants_keep_their_upstream_url_outside_maintenance() -> None:
+    with make_mock_app() as (gw, client, seen):
+        for url in (
+            "http://testserver//v1/chat/completions",
+            "http://testserver/V1/chat/completions",
+        ):
+            r = client.post(url, json={"model": "high-model", "messages": []},
+                            headers={"X-BC250-Priority": "high"})
+            assert r.status_code == 200, r.text
+            assert r.json()["id"] == "ok"
+            assert r.headers["x-bc250-state"] == "ready"
+
+        # Normalisation applies to the prefix tests only: the relayed path keeps
+        # the client's original spelling, exactly as before the fix.
+        assert seen == ["//v1/chat/completions", "/V1/chat/completions"]
+        assert gw.requests_by_priority == {"high": 2, "low": 0}
+        assert gw.maintenance.deferred_rejects == 0
+        assert gw.low_deferred_rejects == 0
