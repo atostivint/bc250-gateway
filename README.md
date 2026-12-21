@@ -128,16 +128,24 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[batch] adapter_timeout_s` | how long the adapter waits for the batch it queued before cancelling it and answering a `502` with a diagnostic (default `1800`) |
 | `[batch] adapter_result_timeout_s` | overall bound on the client request waiting for that result (default `86400`, one night: a batch may wait for the whole off-peak window) |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
+| `[realtime_lfm3] base_url` / `model` | optional dedicated Realtime WebSocket on `/v1/realtime-lfm3`; `clients = [...]` also routes those client names on `/v1/realtime` to LFM3 without an URL change — leaves the Conduit bridge for everyone else |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
 | `[reasoning_defaults] chat_template_disable` | model IDs where the gateway injects `chat_template_kwargs.enable_thinking = false` |
 | `[reasoning_defaults] reasoning_effort_disable` | model IDs where it injects `reasoning_effort = "disabled"` |
+| `[reasoning_defaults] reasoning_effort_defaults` | table `model = "level"` (e.g. `{ "Muse-Glimmer-1.5-30B" = "low" }`) injecting that `reasoning_effort` for models whose chat template ignores `"disabled"`; empty by default. A model listed in both this table and `reasoning_effort_disable` gets `"disabled"`: the disable list wins |
 
 Reasoning models put their draft in `reasoning_content` and the final answer in
 `content`. With a small `max_tokens`, the draft can consume the whole budget and
-leave `content` empty. The two `[reasoning_defaults]` lists let the gateway set
-the sensible default per model, so clients do not have to know each model's
-template. A field explicitly sent by a client is never overwritten: it can
+leave `content` empty. The two `[reasoning_defaults]` lists, plus the
+`reasoning_effort_defaults` table, let the gateway set the sensible default per
+model, so clients do not have to know each model's template. For a model whose
+chat template ignores `"disabled"` and `enable_thinking = false` (e.g.
+Muse-Glimmer-1.5-30B, whose template defaults to `xhigh` = 512 reasoning
+tokens), `reasoning_effort_defaults` injects a usable level such as `"low"`.
+When both settings list the same model, `reasoning_effort_disable` wins and
+`"disabled"` is injected. A field explicitly sent by a client is never
+overwritten: it can
 always ask for reasoning back. Only `/v1/chat/completions` is rewritten; other
 endpoints and their bodies pass through untouched.
 

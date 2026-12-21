@@ -2,17 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import json
 import logging
+import math
+import sys
 import time
+from array import array
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from power import PowerError
+from vad import get_vad
 
 if TYPE_CHECKING:
     from gateway import Gateway
@@ -158,37 +166,51 @@ async def _bridge_realtime(gw: Gateway, client: WebSocket, upstream: Any) -> Non
 
 
 def install_realtime(app: FastAPI, gw: Gateway,
-                     authorized_headers: Callable[[Any], bool]) -> None:
+                     resolve_ws_client: Callable[[Any], Any]) -> None:
     cfg = gw.cfg
 
     # -- Realtime (WebSocket) surface --------------------------------------- #
     @app.websocket("/v1/realtime")
     async def realtime(websocket: WebSocket) -> None:
-        """Bridge OpenAI Realtime WebSocket to the speech-to-speech server."""
-        if not authorized_headers(websocket.headers):
+        """Bridge OpenAI Realtime WebSocket to speech-to-speech, or to LFM3."""
+        client = resolve_ws_client(websocket.headers)
+        if client is None:
             await websocket.close(code=1008, reason="unauthorized")
+            return
+        # Conduit can test LFM3 on the historical endpoint simply by using a
+        # client name listed in [realtime_lfm3] clients. No URL change needed.
+        if cfg.lfm3_realtime_url and client.name in cfg.realtime_lfm3_clients:
+            await _serve_lfm3_realtime(gw, websocket)
             return
         if not cfg.speech_url:
             await websocket.close(code=1012, reason="speech backend not configured")
             return
 
         gw.note_request("high")
-        if gw.state != "ready" and not await gw.ensure_ready():
-            await websocket.close(code=1013, reason="backend unavailable")
-            return
-
-        await gw.ensure_speech_started()
-        gw.note_request("high")
-        if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
-            await websocket.close(code=1013, reason="speech backend not ready")
-            return
-
-        gw.note_request("high")
-        gw.last_speech_activity = time.monotonic()
         gw.active_requests += 1
-        gw.active_speech_sessions += 1
+        speech_session = False
         try:
+            # Accept before the cold start: Conduit's relay gives up when the
+            # WebSocket handshake itself takes more than a few seconds. Holding
+            # an accepted socket lets the client wait while ensure_ready() wakes
+            # the card and starts the speech server.
             await websocket.accept()
+            if gw.state != "ready":
+                LOG.info("speech bridge: holding %s during cold start", websocket.client)
+                if not await gw.ensure_ready():
+                    await websocket.close(code=1013, reason="backend unavailable")
+                    return
+
+            await gw.ensure_speech_started()
+            gw.note_request("high")
+            if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
+                await websocket.close(code=1013, reason="speech backend not ready")
+                return
+
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            gw.active_speech_sessions += 1
+            speech_session = True
             url = f"{cfg.speech_url}/v1/realtime"
             if websocket.url.query:
                 url += "?" + websocket.url.query
@@ -203,9 +225,316 @@ def install_realtime(app: FastAPI, gw: Gateway,
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1011, reason="speech backend error")
         finally:
+            if speech_session:
+                gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
             now = time.monotonic()
             gw.last_real_request = now
             gw.last_high_request = now
             gw.last_speech_activity = now
-            gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
             gw.active_requests = max(0, gw.active_requests - 1)
+
+
+class _Lfm3State:
+    """Per-session Realtime protocol shim for llama.cpp / LFM3.
+
+    llama.cpp b13077 advertises turn_detection=null and never commits audio
+    by itself, while Conduit expects server VAD and server-side TTS. This
+    state forces spoken output, emulates silence-triggered commits, and
+    keeps the client's requested turn_detection in session.* events.
+    """
+
+    SPEECH_RMS = 600.0
+    SPEECH_PROB_THRESHOLD = 0.5
+    MIN_SPEECH_S = 0.15
+    MIN_UTTERANCE_S = 0.25
+    SILENCE_S = 0.55
+
+    def __init__(self, vad: Any = None, use_default_vad: bool = True) -> None:
+        self.turn_detection: Any = {"type": "server_vad"}
+        self.sample_rate = 16000
+        self.speaking = False
+        self.speech_s = 0.0
+        self.silence_s = 0.0
+        self.awaiting = False
+        self.last_speech_s = 0.0
+        self.last_silence_s = 0.0
+        self.client_counts: Counter[str] = Counter()
+        self.upstream_counts: Counter[str] = Counter()
+        self.audio_bytes = 0
+        self.errors = 0
+        self._vad = vad if vad is not None else (get_vad() if use_default_vad else None)
+        self._vad_failed = False
+
+    def _vad_frames(self, raw: bytes) -> list[tuple[float, float]]:
+        """Return (duration_s, speech_probability) frames from PCM16 bytes."""
+        if self._vad is not None:
+            try:
+                return self._vad.feed_int16(raw, self.sample_rate)
+            except Exception as exc:
+                if not self._vad_failed:
+                    LOG.warning("lfm3 realtime: VAD frame failed, using RMS: %s", exc)
+                    self._vad_failed = True
+                self._vad = None
+        frames: list[tuple[float, float]] = []
+        for offset in range(0, len(raw), 1024):  # 512 samples at 16-bit
+            segment = raw[offset:offset + 1024]
+            samples_n = len(segment) // 2
+            if samples_n < 16:
+                continue
+            samples = array("h")
+            samples.frombytes(segment[:samples_n * 2])
+            if sys.byteorder != "little":
+                samples.byteswap()
+            rms = math.sqrt(sum(s * s for s in samples) / samples_n)
+            frames.append((samples_n / float(self.sample_rate),
+                           1.0 if rms >= self.SPEECH_RMS else 0.0))
+        return frames
+
+    def _feed_audio(self, audio_b64: str) -> bool:
+        """Track speech/silence; return True when the utterance should commit."""
+        if self.awaiting:
+            return False
+        try:
+            raw = base64.b64decode(audio_b64)
+        except Exception:
+            return False
+        for duration, probability in self._vad_frames(raw):
+            if probability >= self.SPEECH_PROB_THRESHOLD:
+                self.silence_s = 0.0
+                self.speech_s += duration
+                if self.speech_s >= self.MIN_SPEECH_S:
+                    self.speaking = True
+                continue
+            if self.speaking:
+                self.silence_s += duration
+                if self.silence_s >= self.SILENCE_S:
+                    if self.speech_s >= self.MIN_UTTERANCE_S:
+                        self.last_speech_s = self.speech_s
+                        self.last_silence_s = self.silence_s
+                        self.speaking = False
+                        self.speech_s = 0.0
+                        self.silence_s = 0.0
+                        self.awaiting = True
+                        return True
+                    self.speaking = False
+                    self.speech_s = 0.0
+                    self.silence_s = 0.0
+            else:
+                self.speech_s = 0.0
+                self.silence_s = 0.0
+        return False
+
+    def prepare_client_text(self, text: str) -> tuple[str, list[str]]:
+        try:
+            event = json.loads(text)
+        except (TypeError, ValueError):
+            return text, []
+        if not isinstance(event, dict):
+            return text, []
+        kind = event.get("type")
+        self.client_counts[str(kind)] += 1
+        if kind == "session.update":
+            session = event.get("session")
+            if not isinstance(session, dict):
+                return text, []
+            audio = session.get("audio") if isinstance(session.get("audio"), dict) else {}
+            inp = audio.get("input") if isinstance(audio.get("input"), dict) else {}
+            fmt = inp.get("format") if isinstance(inp.get("format"), dict) else {}
+            if isinstance(fmt.get("rate"), int):
+                self.sample_rate = max(8000, fmt["rate"])
+            if "turn_detection" in inp:
+                self.turn_detection = inp.get("turn_detection")
+            before = session.get("output_modalities")
+            session["output_modalities"] = ["text", "audio"]
+            LOG.info(
+                "lfm3 realtime: client session output_modalities=%r -> ['text', 'audio'] "
+                "turn_detection=%s input_rate=%s instructions_chars=%d",
+                before, json.dumps(self.turn_detection), self.sample_rate,
+                len(session.get("instructions") or ""))
+            return json.dumps(event, ensure_ascii=False), []
+        if kind == "response.create":
+            target = event.get("response")
+            if not isinstance(target, dict):
+                target = {}
+                event["response"] = target
+            before = target.get("output_modalities")
+            target["output_modalities"] = ["text", "audio"]
+            self.awaiting = True
+            self.speaking = False
+            self.speech_s = 0.0
+            self.silence_s = 0.0
+            if before != ["text", "audio"]:
+                LOG.info("lfm3 realtime: client response output_modalities=%r -> ['text', 'audio']", before)
+            return json.dumps(event, ensure_ascii=False), []
+        if kind == "input_audio_buffer.commit":
+            self.speaking = False
+            self.speech_s = 0.0
+            self.silence_s = 0.0
+            return text, []
+        if kind == "input_audio_buffer.append":
+            audio = event.get("audio")
+            follow: list[str] = []
+            if isinstance(audio, str) and self._feed_audio(audio):
+                LOG.info("lfm3 realtime: auto-commit after %.2fs speech + %.2fs silence",
+                         self.last_speech_s, self.last_silence_s)
+                follow.append(json.dumps({"type": "input_audio_buffer.commit"}))
+                follow.append(json.dumps({
+                    "type": "response.create",
+                    "response": {"output_modalities": ["text", "audio"]}}))
+            return text, follow
+        return text, []
+
+    def prepare_upstream_text(self, text: str) -> str:
+        try:
+            event = json.loads(text)
+        except (TypeError, ValueError):
+            return text
+        if not isinstance(event, dict):
+            return text
+        kind = event.get("type")
+        self.upstream_counts[str(kind)] += 1
+        if kind == "error":
+            self.errors += 1
+            self.awaiting = False
+            LOG.warning("lfm3 realtime upstream error: %s",
+                        json.dumps(event, ensure_ascii=False)[:500])
+        elif kind == "response.done":
+            self.awaiting = False
+        elif kind == "response.output_audio.delta":
+            delta = event.get("delta")
+            if isinstance(delta, str):
+                with contextlib.suppress(Exception):
+                    self.audio_bytes += len(base64.b64decode(delta))
+        if kind in ("session.created", "session.updated"):
+            session = event.get("session")
+            if isinstance(session, dict) and self.turn_detection is not None:
+                audio = session.get("audio")
+                if not isinstance(audio, dict):
+                    audio = {}
+                    session["audio"] = audio
+                inp = audio.get("input")
+                if not isinstance(inp, dict):
+                    inp = {}
+                    audio["input"] = inp
+                inp["turn_detection"] = self.turn_detection
+                if kind == "session.updated":
+                    LOG.info("lfm3 realtime: %s -> turn_detection=%s", kind,
+                             json.dumps(self.turn_detection))
+                return json.dumps(event, ensure_ascii=False)
+        return text
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "vad": getattr(self._vad, "name", "rms") if self._vad is not None else "rms",
+            "client_events": dict(self.client_counts),
+            "upstream_events": dict(self.upstream_counts),
+            "audio_bytes": self.audio_bytes,
+            "errors": self.errors,
+        }
+
+
+async def _bridge_lfm3(gw: Gateway, client: WebSocket, upstream: Any) -> None:
+    """LFM3 bridge with audio-output forcing and gateway-side server VAD."""
+    state = _Lfm3State()
+
+    async def client_to_upstream() -> None:
+        while True:
+            message = await client.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            text = message.get("text")
+            data = message.get("bytes")
+            if text is not None:
+                rewritten, follow = state.prepare_client_text(text)
+                await upstream.send(rewritten)
+                for item in follow:
+                    await upstream.send(item)
+            elif data is not None:
+                await upstream.send(data)
+
+    async def upstream_to_client() -> None:
+        async for message in upstream:
+            gw.note_request("high")
+            gw.last_speech_activity = time.monotonic()
+            if isinstance(message, str):
+                await client.send_text(state.prepare_upstream_text(message))
+            else:
+                await client.send_bytes(message)
+
+    tasks = [asyncio.create_task(client_to_upstream()),
+             asyncio.create_task(upstream_to_client())]
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc and not isinstance(exc, (WebSocketDisconnect, ConnectionClosed)):
+                LOG.warning("lfm3 realtime bridge leg failed: %s", exc)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        LOG.info("lfm3 realtime closed: %s",
+                 json.dumps(state.summary(), ensure_ascii=False))
+
+
+async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
+    """Shared LFM3 bridge, used by both /v1/realtime and /v1/realtime-lfm3."""
+    cfg = gw.cfg
+    if not cfg.lfm3_realtime_url:
+        await websocket.close(code=1012, reason="lfm3 realtime backend not configured")
+        return
+
+    gw.note_request("high")
+    gw.active_requests += 1
+    try:
+        # Accept immediately, as on the speech bridge: a cold start must not
+        # hold the WebSocket handshake past the client's connect timeout.
+        await websocket.accept()
+        if gw.state != "ready":
+            LOG.info("lfm3 realtime: holding %s during cold start", websocket.client)
+            if not await gw.ensure_ready():
+                await websocket.close(code=1013, reason="backend unavailable")
+                return
+
+        # Never start an LFM3 session over an idle Conduit speech server;
+        # stop_speech_if_running refuses while a phone call is active.
+        await gw.stop_speech_if_running("lfm3 realtime")
+
+        gw.note_request("high")
+        gw.last_real_request = time.monotonic()
+        url = (cfg.lfm3_realtime_url + "/v1/realtime?model="
+               + quote(cfg.lfm3_realtime_model, safe=""))
+        LOG.info("lfm3 realtime bridge: %s <- %s", url, websocket.client)
+        try:
+            async with ws_connect(url, open_timeout=60.0, max_size=16 * 1024 * 1024) as upstream:
+                await _bridge_lfm3(gw, websocket, upstream)
+        except (ConnectionClosed, WebSocketDisconnect):
+            pass
+        except Exception as exc:
+            LOG.warning("lfm3 realtime bridge error: %s", exc)
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1011, reason="lfm3 realtime backend error")
+    finally:
+        now = time.monotonic()
+        gw.last_real_request = now
+        gw.last_high_request = now
+        gw.active_requests = max(0, gw.active_requests - 1)
+
+
+def install_lfm3_realtime(app: FastAPI, gw: Gateway,
+                          resolve_ws_client: Callable[[Any], Any]) -> None:
+    """Explicit Realtime WebSocket for LFM3, without touching /v1/realtime."""
+    @app.websocket("/v1/realtime-lfm3")
+    async def realtime_lfm3(websocket: WebSocket) -> None:
+        if resolve_ws_client(websocket.headers) is None:
+            await websocket.close(code=1008, reason="unauthorized")
+            return
+        await _serve_lfm3_realtime(gw, websocket)

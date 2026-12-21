@@ -128,6 +128,14 @@ chat_template_disable = [
   "ccore-web-coder-Q4_K_M",
 ]
 reasoning_effort_disable = ["Olala-v1.0-mini-7A1B-q5_k_m"]
+# Niveau de raisonnement par modele, en table `modele = "niveau"` (ex. `"low"`), pour
+# les modeles dont le chat template ignore `"disabled"` et enable_thinking = false
+# (ex. Muse-Glimmer-1.5-30B : le template impose xhigh = 512 tokens de
+# reasoning, ce qui vide `content` quand max_tokens est petit). Table vide = aucun
+# changement (compatibilite). Un client qui envoie deja reasoning_effort garde
+# toujours la main ; si un modele figure AUSSI dans reasoning_effort_disable,
+# c'est `"disabled"` qui gagne.
+reasoning_effort_defaults = {}     # ex. : { "Muse-Glimmer-1.5-30B" = "low" }
 
 # Serveur speech-to-speech (WebSocket Realtime), sur la même carte mais un
 # autre port. Sans cette section, /v1/realtime refuse les connexions.
@@ -140,6 +148,17 @@ stop_command = []
 command_timeout = 30.0
 idle_timeout = 300.0
 stop_for_models = []
+
+# Route Real-time dédiée au preset LFM3-Audio de llama-swap. /v1/realtime
+# reste réservé au bridge speech-to-speech ci-dessus ; celle-ci écoute sur
+# /v1/realtime-lfm3 et transmet le model dans la query string. Vide = off.
+[realtime_lfm3]
+base_url = "ws://10.0.0.10:8080"
+model = "LFM3-Audio-2B-Q4_K_M"
+# Noms de clients ([[gateway.clients]]) autorisés à joindre LFM3 sur
+# /v1/realtime SANS changer d'URL — pratique pour tester depuis Conduit.
+# Les autres clients gardent le bridge speech-to-speech.
+clients = []
 
 [wake]
 # argv, sans shell. Sur cette carte la prise EST le bouton power : elle démarre
