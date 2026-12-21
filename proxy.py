@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import low_wake_refusal
 from config import apply_reasoning_defaults
-from maintenance import deferred_payload
+from maintenance import defer_if_maintenance, deferred_payload, deferred_response
 from power import wake_failure_payload
 from scheduler import QueueTimeout, Ticket
 from telemetry import (
@@ -345,8 +345,30 @@ def install_proxy(app: FastAPI, gw: Gateway,
             stream=want_stream,
         )
 
+        # The catch-all path is exactly what Starlette captured, not a
+        # canonical /v1/ URL: "//v1/x" arrives as "/v1/x" and "/V1/x" as
+        # "V1/x". Normalise ONLY the prefix tests below; the URL relayed
+        # upstream keeps the client's original spelling.
+        is_v1 = path.lstrip("/").lower().startswith("v1/")
+
+        priority = client.priority
+        if priority == "high" and is_v1:
+            hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
+            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
+                priority = "low"
+        trace.priority = priority
+
+        # Maintenance stops ALL inference, not only low-priority work. This
+        # gate sits before model lookup, no-wake, admission, wake and every
+        # upstream call, so nothing can touch the card during the window.
+        if is_v1:
+            retry_s = defer_if_maintenance(gw, priority)
+            if retry_s is not None:
+                trace.finish(503)
+                return deferred_response(retry_s, "maintenance", gw.state)
+
         if (
-            path.startswith("v1/")
+            is_v1
             and req_model
             and not gw.model_known(req_model)
         ):
@@ -369,7 +391,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
             )
 
         no_wake = request.headers.get("x-bc250-no-wake", "").strip().lower() in {"1", "true", "yes"}
-        if path.startswith("v1/") and no_wake and gw.state != "ready":
+        if is_v1 and no_wake and gw.state != "ready":
             gw.no_wake_rejects += 1
             trace.finish(503)
             return JSONResponse(
@@ -379,14 +401,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 headers={"x-bc250-state": gw.state},
             )
 
-        priority = client.priority
-        if priority == "high" and path.startswith("v1/"):
-            hdr_prio = request.headers.get("x-bc250-priority", "").strip().lower()
-            if hdr_prio == "low" or (req_model and req_model in cfg.low_models and hdr_prio != "high"):
-                priority = "low"
-        trace.priority = priority
-
-        if priority == "low" and path.startswith("v1/"):
+        if priority == "low" and is_v1:
             allowed, retry_s, reason = await gw.check_low_admission()
             if not allowed:
                 gw.low_deferred_rejects += 1
@@ -495,7 +510,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                     # VRAM: the queue can aim its next admission at it instead of
                     # at whatever it assumed from the previous grant.
                     gw.sched.note_loaded_model(req_model)
-                if path.startswith("v1/"):
+                if is_v1:
                     out_headers["x-bc250-state"] = "ready" if was_ready_at_entry else "woken"
                     out_headers["x-bc250-wake-ms"] = str(wake_ms)
                 return Response(r.content, status_code=r.status_code, headers=out_headers)

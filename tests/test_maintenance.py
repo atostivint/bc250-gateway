@@ -11,7 +11,9 @@ import time
 from datetime import datetime
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import gateway  # noqa: E402
@@ -32,6 +34,41 @@ def make_app(**overrides):
         app = gateway.build_app(gw)
         with TestClient(app) as client:
             yield gw, client
+
+
+@contextlib.contextmanager
+def make_mock_app(**overrides):
+    """Gateway with a mocked upstream: `seen` is every path that reached it."""
+    seen: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"id": "ok", "choices": []})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        cfg = gateway.Config(
+            models_cache=str(root / "models.json"),
+            keepawake_file=str(root / "keep-awake"),
+            low_models={"low-model"},
+            **overrides,
+        )
+        gw = gateway.Gateway(cfg)
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw._models_cache = {"data": [{"id": "high-model"}, {"id": "low-model"}]}
+        gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = gateway.build_app(gw)
+        with TestClient(app) as client:
+            yield gw, client, seen
+
+
+def high_chat(client, model: str = "high-model", **headers) -> httpx.Response:
+    return client.post(
+        "/v1/chat/completions",
+        json={"model": model, "messages": []},
+        headers={"X-BC250-Priority": "high", **headers},
+    )
 
 
 def assert_deferred(r) -> None:
@@ -187,44 +224,167 @@ def test_low_and_batch_deferral() -> None:
         assert_deferred(client.get("/v1/files/file_x"))
         assert_deferred(client.get("/v1/batches/batch_x"))
         assert_deferred(client.post("/v1/batches/batch_x/cancel"))
+        # /v1/models can wake the node on a cold cache: it obeys the gate too.
+        assert_deferred(client.get("/v1/models"))
 
         assert gw.wakes == 0
         assert gw.requests_by_priority == {"high": 0, "low": 0}
-        assert gw.maintenance.deferred_rejects >= 2
+        # Only the two chat requests were low-priority; the batch endpoints and
+        # /v1/models keep the low counter untouched even though they defer.
+        assert gw.low_deferred_rejects == 2
+        assert gw.maintenance.deferred_rejects == gw.maintenance_deferred_rejects >= 2
 
 
-def test_high_priority_pass_through() -> None:
-    seen: list[str] = []
+def test_high_priority_deferred_during_maintenance() -> None:
+    with make_mock_app() as (gw, client, seen):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request.url.path)
-        return httpx.Response(200, json={"id": "ok", "choices": []})
+        r = high_chat(client)
+        assert_deferred(r)
+        assert r.headers["x-bc250-state"] == "ready"
+        assert seen == []
+        assert gw.requests_by_priority == {"high": 0, "low": 0}
+        assert gw.low_deferred_rejects == 0
+        assert gw.maintenance.deferred_rejects == 1
+        assert gw.maintenance_deferred_rejects == 1
+        assert gw.unknown_model_rejects == 0
+        assert gw.no_wake_rejects == 0
+        assert gw.wakes == 0
+        assert gw.maintenance.enabled is True
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = pathlib.Path(tmp)
-        cfg = gateway.Config(
-            models_cache=str(root / "models.json"),
-            keepawake_file=str(root / "keep-awake"),
-            low_models={"low-model"},
-        )
-        gw = gateway.Gateway(cfg)
-        gw.state = "ready"
-        gw.ready_since = time.monotonic()
-        gw._models_cache = {"data": [{"id": "high-model"}, {"id": "low-model"}]}
-        gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        app = gateway.build_app(gw)
+        # The gate runs before model lookup: an unknown model cannot turn a
+        # maintenance refusal into a 404 while the card is being serviced.
+        assert_deferred(high_chat(client, model="not-a-model"))
+        assert gw.unknown_model_rejects == 0
+        assert seen == []
 
-        with TestClient(app) as client:
-            assert client.post("/admin/maintenance", json={
-                "enabled": True, "reason": "m",
-            }).status_code == 200
-            r = client.post(
-                "/v1/chat/completions",
-                json={"model": "high-model", "messages": []},
-                headers={"X-BC250-Priority": "high"},
-            )
+
+def test_release_restores_high_priority_pass_through() -> None:
+    with make_mock_app() as (gw, client, seen):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
+        assert_deferred(high_chat(client))
+        assert seen == []
+
+        r = client.post("/admin/maintenance", json={"enabled": False})
+        assert r.status_code == 200 and r.json()["enabled"] is False
+
+        r = high_chat(client)
+        assert r.status_code == 200, r.text
+        assert r.json()["id"] == "ok"
+        assert seen == ["/v1/chat/completions"]
+        assert gw.requests_by_priority["high"] == 1
+        assert gw.maintenance_deferred_rejects == 1
+        assert gw.keep_awake() is False
+
+
+def test_ttl_expiry_restores_high_priority_pass_through() -> None:
+    with make_mock_app() as (gw, client, seen):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "short", "ttl_seconds": 0.2,
+        }).status_code == 200
+        assert_deferred(high_chat(client))
+        assert seen == []
+
+        time.sleep(0.35)
+        status = client.get("/admin/status").json()
+        assert status["maintenance"]["enabled"] is False
+        assert status["keep_awake"] is False
+
+        r = high_chat(client)
+        assert r.status_code == 200, r.text
+        assert seen == ["/v1/chat/completions"]
+        assert gw.requests_by_priority["high"] == 1
+        assert gw.keep_awake() is False
+
+
+def test_admin_health_and_metrics_stay_reachable() -> None:
+    with make_app() as (gw, client):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
+
+        assert client.get("/health").status_code == 200
+        metrics = client.get("/metrics")
+        assert metrics.status_code == 200
+        assert "bc250_gateway_maintenance 1" in metrics.text
+        status = client.get("/admin/status")
+        assert status.status_code == 200
+        assert status.json()["maintenance"]["enabled"] is True
+
+        # The CI can lift the flag even when every inference route is closed.
+        assert client.post("/admin/maintenance", json={"enabled": False}).status_code == 200
+        assert gw.maintenance.enabled is False
+
+
+def test_realtime_websockets_deferred_during_maintenance() -> None:
+    with make_app() as (gw, client):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
+        for path in ("/v1/realtime", "/v1/realtime-lfm3"):
+            with pytest.raises(WebSocketDisconnect) as caught, client.websocket_connect(path) as ws:
+                ws.receive_text()
+            assert caught.value.code == 1013, (path, caught.value.code)
+            assert "maintenance" in caught.value.reason
+        assert gw.wakes == 0
+        assert gw.active_requests == 0
+        assert gw.maintenance.deferred_rejects == 2
+        assert gw.maintenance_deferred_rejects == 2
+        assert gw.low_deferred_rejects == 0
+
+
+def test_v1_path_variants_cannot_bypass_maintenance() -> None:
+    with make_mock_app() as (gw, client, seen):
+        assert client.post("/admin/maintenance", json={
+            "enabled": True, "reason": "m",
+        }).status_code == 200
+
+        # Absolute URLs are required here: TestClient reads "//v1/..." as a
+        # protocol-relative URL (host "v1", path "/chat/...") and would never
+        # send the doubled slash to the gateway.
+        for url in (
+            "http://testserver//v1/chat/completions",
+            "http://testserver/V1/chat/completions",
+            "http://testserver//v1/models",
+            "http://testserver/V1/models",
+        ):
+            if "models" in url:
+                r = client.get(url)
+            else:
+                r = client.post(url, json={"model": "high-model", "messages": []},
+                                headers={"X-BC250-Priority": "high"})
+            assert_deferred(r)
+            assert r.headers["x-bc250-state"] == "ready"
+
+        assert seen == []
+        assert gw.requests_by_priority == {"high": 0, "low": 0}
+        assert gw.low_deferred_rejects == 0
+        assert gw.maintenance.deferred_rejects == 4
+        assert gw.maintenance_deferred_rejects == 4
+        assert gw.unknown_model_rejects == 0
+        assert gw.no_wake_rejects == 0
+        assert gw.wakes == 0
+
+
+def test_v1_path_variants_keep_their_upstream_url_outside_maintenance() -> None:
+    with make_mock_app() as (gw, client, seen):
+        for url in (
+            "http://testserver//v1/chat/completions",
+            "http://testserver/V1/chat/completions",
+        ):
+            r = client.post(url, json={"model": "high-model", "messages": []},
+                            headers={"X-BC250-Priority": "high"})
             assert r.status_code == 200, r.text
             assert r.json()["id"] == "ok"
-            assert seen == ["/v1/chat/completions"]
-            assert gw.requests_by_priority["high"] == 1
-            assert gw.maintenance.enabled is True
+            assert r.headers["x-bc250-state"] == "ready"
+
+        # Normalisation applies to the prefix tests only: the relayed path keeps
+        # the client's original spelling, exactly as before the fix.
+        assert seen == ["//v1/chat/completions", "/V1/chat/completions"]
+        assert gw.requests_by_priority == {"high": 2, "low": 0}
+        assert gw.maintenance.deferred_rejects == 0
+        assert gw.low_deferred_rejects == 0
