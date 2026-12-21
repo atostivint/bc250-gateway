@@ -128,6 +128,14 @@ chat_template_disable = [
   "ccore-web-coder-Q4_K_M",
 ]
 reasoning_effort_disable = ["Olala-v1.0-mini-7A1B-q5_k_m"]
+# Niveau de raisonnement par modele, en table `modele = "niveau"` (ex. `"low"`), pour
+# les modeles dont le chat template ignore `"disabled"` et enable_thinking = false
+# (ex. Muse-Glimmer-1.5-30B : le template impose xhigh = 512 tokens de
+# reasoning, ce qui vide `content` quand max_tokens est petit). Table vide = aucun
+# changement (compatibilite). Un client qui envoie deja reasoning_effort garde
+# toujours la main ; si un modele figure AUSSI dans reasoning_effort_disable,
+# c'est `"disabled"` qui gagne.
+reasoning_effort_defaults = {}     # ex. : { "Muse-Glimmer-1.5-30B" = "low" }
 
 # Serveur speech-to-speech (WebSocket Realtime), sur la même carte mais un
 # autre port. Sans cette section, /v1/realtime refuse les connexions.

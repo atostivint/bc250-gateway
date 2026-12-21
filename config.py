@@ -117,6 +117,34 @@ def _parse_model_slots(raw: Any) -> dict[str, int]:
     return slots
 
 
+def _parse_reasoning_effort_defaults(raw: Any) -> dict[str, str]:
+    """Parse the reasoning_defaults.reasoning_effort_defaults table.
+
+    Opt-in table of model = "level" (e.g. "low"). It exists for models whose
+    chat template ignores "disabled" and enable_thinking = false: the gateway
+    sets a usable effort level instead of leaving the template's expensive
+    default (xhigh = 512 reasoning tokens) in charge.
+
+    Malformed entries are dropped rather than injected: a non-string level, an
+    empty level, or an empty model name would produce an invalid request. An
+    empty table keeps the historical behaviour.
+    """
+    if not isinstance(raw, dict):
+        LOG.warning("[reasoning_defaults] reasoning_effort_defaults must be a "
+                    "table (model = level): ignored")
+        return {}
+    defaults: dict[str, str] = {}
+    for model, value in raw.items():
+        name = str(model).strip()
+        if not name or not isinstance(value, str):
+            continue
+        level = value.strip()
+        if not level:
+            continue
+        defaults[name] = level
+    return defaults
+
+
 def is_in_time_windows(minute_of_day: int, windows: list[tuple[int, int]]) -> bool:
     """True when the minute is inside a window.
 
@@ -253,6 +281,10 @@ class Config:
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
     reasoning_chat_template_disable: set[str] = field(default_factory=set)
     reasoning_effort_disable: set[str] = field(default_factory=set)
+    # Niveau par defaut pour les modeles qui ignorent "disabled" et
+    # enable_thinking = false (voir reasoning_effort_defaults). Jamais ecrit sur
+    # un champ deja present dans la requete du client.
+    reasoning_effort_defaults: dict[str, str] = field(default_factory=dict)
 
     wake_command: list[str] = field(default_factory=list)
     wake_command_timeout: float = 60.0
@@ -387,6 +419,8 @@ class Config:
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))
         c.reasoning_effort_disable = set(r.get("reasoning_effort_disable", []))
+        c.reasoning_effort_defaults = _parse_reasoning_effort_defaults(
+            r.get("reasoning_effort_defaults", {}))
 
         sp = raw.get("speech", {})
         c.speech_url = str(sp.get("base_url", c.speech_url) or "").rstrip("/")
@@ -440,8 +474,16 @@ class Config:
 def apply_reasoning_defaults(cfg: Config, path: str, payload: Any) -> bool:
     """Inject a model-specific reasoning default into a chat-completions body.
 
-    Explicit client fields always win. Returns True when the body changed so the
-    caller can re-serialize it before forwarding.
+    Explicit client fields always win, including an explicit null: a field
+    present in the body is never rewritten. Returns True when the body changed
+    so the caller can re-serialize it before forwarding.
+
+    Only v1/chat/completions is touched; other endpoints pass through. When a
+    model appears in both reasoning_effort_disable and reasoning_effort_defaults,
+    the disable list wins: it is the older, explicit "turn reasoning off"
+    decision, so existing configurations keep their behaviour and the outcome
+    stays deterministic. The defaults table is the fallback for models whose
+    chat template ignores "disabled" altogether.
     """
     if path != "v1/chat/completions" or not isinstance(payload, dict):
         return False
@@ -460,6 +502,12 @@ def apply_reasoning_defaults(cfg: Config, path: str, payload: Any) -> bool:
     if model in cfg.reasoning_effort_disable and "reasoning_effort" not in payload:
         payload["reasoning_effort"] = "disabled"
         changed = True
+    elif (model in cfg.reasoning_effort_defaults
+          and "reasoning_effort" not in payload):
+        level = cfg.reasoning_effort_defaults[model]
+        if level:
+            payload["reasoning_effort"] = level
+            changed = True
     if changed:
         LOG.info("reasoning default injected for model %s", model)
     return changed

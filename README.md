@@ -133,12 +133,19 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[shutdown] low_idle_timeout` / `night_idle_timeout` | shorter idle timeouts when only low-priority traffic ran or during `night_hours` |
 | `[reasoning_defaults] chat_template_disable` | model IDs where the gateway injects `chat_template_kwargs.enable_thinking = false` |
 | `[reasoning_defaults] reasoning_effort_disable` | model IDs where it injects `reasoning_effort = "disabled"` |
+| `[reasoning_defaults] reasoning_effort_defaults` | table `model = "level"` (e.g. `{ "Muse-Glimmer-1.5-30B" = "low" }`) injecting that `reasoning_effort` for models whose chat template ignores `"disabled"`; empty by default. A model listed in both this table and `reasoning_effort_disable` gets `"disabled"`: the disable list wins |
 
 Reasoning models put their draft in `reasoning_content` and the final answer in
 `content`. With a small `max_tokens`, the draft can consume the whole budget and
-leave `content` empty. The two `[reasoning_defaults]` lists let the gateway set
-the sensible default per model, so clients do not have to know each model's
-template. A field explicitly sent by a client is never overwritten: it can
+leave `content` empty. The two `[reasoning_defaults]` lists, plus the
+`reasoning_effort_defaults` table, let the gateway set the sensible default per
+model, so clients do not have to know each model's template. For a model whose
+chat template ignores `"disabled"` and `enable_thinking = false` (e.g.
+Muse-Glimmer-1.5-30B, whose template defaults to `xhigh` = 512 reasoning
+tokens), `reasoning_effort_defaults` injects a usable level such as `"low"`.
+When both settings list the same model, `reasoning_effort_disable` wins and
+`"disabled"` is injected. A field explicitly sent by a client is never
+overwritten: it can
 always ask for reasoning back. Only `/v1/chat/completions` is rewritten; other
 endpoints and their bodies pass through untouched.
 
