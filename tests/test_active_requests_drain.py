@@ -10,6 +10,7 @@ forever. These tests pin both sides of that distinction.
 * a request admitted BEFORE maintenance stays counted until its stream ends,
   so ``active_requests=1`` during the pause is the expected shape, not a bug.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -37,8 +38,9 @@ MODEL = "high-model"
 # harness: the slice of httpx.AsyncClient the proxy touches
 # --------------------------------------------------------------------------- #
 class _FakeResponse:
-    def __init__(self, status_code: int, chunks: tuple[bytes, ...],
-                 error: Exception | None) -> None:
+    def __init__(
+        self, status_code: int, chunks: tuple[bytes, ...], error: Exception | None
+    ) -> None:
         self.status_code = status_code
         self._chunks = list(chunks)
         self._error = error
@@ -64,18 +66,24 @@ class _FakeStream:
     async def __aenter__(self) -> _FakeResponse:
         if self._upstream.stream_error is not None:
             raise self._upstream.stream_error
-        return _FakeResponse(self._upstream.status_code, self._upstream.chunks,
-                             self._upstream.stream_error)
+        return _FakeResponse(
+            self._upstream.status_code,
+            self._upstream.chunks,
+            self._upstream.stream_error,
+        )
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         return False
 
 
 class FakeUpstream:
-    def __init__(self, status_code: int = 200,
-                 chunks: tuple[bytes, ...] = (b'data: {"ok":true}\n\n',),
-                 error: Exception | None = None,
-                 stream_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int = 200,
+        chunks: tuple[bytes, ...] = (b'data: {"ok":true}\n\n',),
+        error: Exception | None = None,
+        stream_error: Exception | None = None,
+    ) -> None:
         self.status_code = status_code
         self.chunks = chunks
         self.error = error
@@ -86,10 +94,14 @@ class FakeUpstream:
         self.requests.append(url)
         if self.error is not None:
             raise self.error
-        payload = (b'{"ok":true}' if self.status_code < 400
-                   else b'{"error":{"message":"boom"}}')
-        return httpx.Response(self.status_code, content=payload,
-                              request=httpx.Request(method, url))
+        payload = (
+            b'{"ok":true}'
+            if self.status_code < 400
+            else b'{"error":{"message":"boom"}}'
+        )
+        return httpx.Response(
+            self.status_code, content=payload, request=httpx.Request(method, url)
+        )
 
     def stream(self, method: str, url: str, **kwargs) -> _FakeStream:
         self.requests.append(url)
@@ -102,8 +114,7 @@ class FakeUpstream:
         return None
 
 
-def _make_app(tmp_path: pathlib.Path, upstream: FakeUpstream, *,
-              state: str = "ready"):
+def _make_app(tmp_path: pathlib.Path, upstream: FakeUpstream, *, state: str = "ready"):
     cfg = gateway.Config(
         models_cache=str(tmp_path / "models.json"),
         keepawake_file=str(tmp_path / "keep-awake"),
@@ -117,8 +128,11 @@ def _make_app(tmp_path: pathlib.Path, upstream: FakeUpstream, *,
 
 
 def _payload(stream: bool = False, model: str = MODEL) -> dict:
-    return {"model": model, "stream": stream,
-            "messages": [{"role": "user", "content": "hi"}]}
+    return {
+        "model": model,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
 
 
 def _priority(value: str) -> dict[str, str]:
@@ -133,8 +147,9 @@ def test_maintenance_defers_v1_without_touching_the_counter(tmp_path) -> None:
     gw, app = _make_app(tmp_path, upstream)
     with TestClient(app) as client:
         gw.maintenance.enable("upgrade", 300)
-        chat = client.post("/v1/chat/completions", json=_payload(),
-                           headers=_priority("high"))
+        chat = client.post(
+            "/v1/chat/completions", json=_payload(), headers=_priority("high")
+        )
         models = client.get("/v1/models")
         assert chat.status_code == 503, chat.text
         assert models.status_code == 503, models.text
@@ -150,8 +165,9 @@ def test_low_maintenance_deferral_counts_as_deferred_not_active(tmp_path) -> Non
     gw, app = _make_app(tmp_path, FakeUpstream())
     with TestClient(app) as client:
         gw.maintenance.enable("upgrade", 300)
-        r = client.post("/v1/chat/completions", json=_payload(),
-                        headers=_priority("low"))
+        r = client.post(
+            "/v1/chat/completions", json=_payload(), headers=_priority("low")
+        )
         assert r.status_code == 503, r.text
         assert r.json()["error"]["type"] == "maintenance_deferred"
         assert gw.low_deferred_rejects == 1
@@ -177,8 +193,14 @@ class _TimeoutScheduler:
     enabled = True
 
     def snapshot(self) -> dict[str, int]:
-        return {"slot_limit": 1, "low_slots": 1, "waiting_high": 0,
-                "waiting_low": 1, "running_high": 0, "running_low": 0}
+        return {
+            "slot_limit": 1,
+            "low_slots": 1,
+            "waiting_high": 0,
+            "waiting_low": 1,
+            "running_high": 0,
+            "running_low": 0,
+        }
 
     async def acquire(self, priority: str, model: str | None = None):
         raise QueueTimeout("park_timeout")
@@ -191,8 +213,9 @@ def test_queue_timeout_does_not_increment(tmp_path) -> None:
     gw, app = _make_app(tmp_path, FakeUpstream())
     gw.sched = _TimeoutScheduler()  # type: ignore[assignment]
     with TestClient(app) as client:
-        r = client.post("/v1/chat/completions", json=_payload(),
-                        headers=_priority("low"))
+        r = client.post(
+            "/v1/chat/completions", json=_payload(), headers=_priority("low")
+        )
         assert r.status_code == 429, r.text
         assert r.json()["error"]["type"] == "queue_timeout"
         assert gw.active_requests == 0
@@ -223,8 +246,9 @@ def test_stream_fully_consumed_releases_the_slot(tmp_path) -> None:
     chunks = (b"data: one\n\n", b"data: two\n\n")
     gw, app = _make_app(tmp_path, FakeUpstream(chunks=chunks))
     with TestClient(app) as client:
-        with client.stream("POST", "/v1/chat/completions",
-                           json=_payload(stream=True)) as r:
+        with client.stream(
+            "POST", "/v1/chat/completions", json=_payload(stream=True)
+        ) as r:
             body = b"".join(r.iter_bytes())
         assert r.status_code == 200
         assert b"data: one" in body and b"data: two" in body
@@ -265,8 +289,9 @@ class _StalledUpstream(FakeUpstream):
 def test_stream_client_disconnect_mid_stream_releases_the_slot(tmp_path) -> None:
     gw, app = _make_app(tmp_path, _StalledUpstream())
     with TestClient(app) as client:
-        with client.stream("POST", "/v1/chat/completions",
-                           json=_payload(stream=True)) as r:
+        with client.stream(
+            "POST", "/v1/chat/completions", json=_payload(stream=True)
+        ) as r:
             assert b"data: first" in next(r.iter_bytes())
         # StreamingResponse's body generator is closed on response teardown;
         # its finally is what decrements here (the handler already returned).
@@ -283,13 +308,22 @@ async def test_asgi_early_disconnect_releases_the_slot(tmp_path) -> None:
         yield b"never sent"
 
     gw.active_requests = 1
-    response = StreamingResponse(proxy._tracked(gw, source()),
-                                 media_type="text/event-stream")
+    response = StreamingResponse(
+        proxy._tracked(gw, source()), media_type="text/event-stream"
+    )
     scope = {
-        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-        "method": "POST", "scheme": "http", "path": "/", "raw_path": b"/",
-        "query_string": b"", "root_path": "", "headers": [],
-        "client": ("127.0.0.1", 1), "server": ("test", 80),
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
     }
 
     async def receive():
@@ -302,8 +336,7 @@ async def test_asgi_early_disconnect_releases_the_slot(tmp_path) -> None:
     assert gw.active_requests == 0
 
 
-async def test_tracked_generator_releases_when_cut_before_first_chunk(
-        tmp_path) -> None:
+async def test_tracked_generator_releases_when_cut_before_first_chunk(tmp_path) -> None:
     # Same contract as a client cut while only ': bc250-loading' comments have
     # left: the generator has started, is waiting on the backend, and its
     # finally must still release the slot reserved by proxy().
@@ -332,8 +365,9 @@ def test_stream_upstream_error_releases_the_slot(tmp_path) -> None:
     upstream = FakeUpstream(stream_error=httpx.ConnectError("refused"))
     gw, app = _make_app(tmp_path, upstream)
     with TestClient(app) as client:
-        with client.stream("POST", "/v1/chat/completions",
-                           json=_payload(stream=True)) as r:
+        with client.stream(
+            "POST", "/v1/chat/completions", json=_payload(stream=True)
+        ) as r:
             body = r.read()
         assert b"backend error" in body
         assert gw.active_requests == 0
@@ -380,8 +414,10 @@ def test_realtime_auth_refusal_does_not_increment(tmp_path) -> None:
     gw = gateway.Gateway(cfg)
     gw.state = "ready"
     with TestClient(gateway.build_app(gw)) as client:
-        with pytest.raises(WebSocketDisconnect) as caught, \
-                client.websocket_connect("/v1/realtime") as ws:
+        with (
+            pytest.raises(WebSocketDisconnect) as caught,
+            client.websocket_connect("/v1/realtime") as ws,
+        ):
             ws.receive_text()
         assert caught.value.code == 1008
         assert gw.active_requests == 0
@@ -392,8 +428,10 @@ def test_realtime_maintenance_1013_does_not_increment(tmp_path) -> None:
     with TestClient(app) as client:
         gw.maintenance.enable("upgrade", 300)
         for path in ("/v1/realtime", "/v1/realtime-lfm3"):
-            with pytest.raises(WebSocketDisconnect) as caught, \
-                    client.websocket_connect(path) as ws:
+            with (
+                pytest.raises(WebSocketDisconnect) as caught,
+                client.websocket_connect(path) as ws,
+            ):
                 ws.receive_text()
             assert caught.value.code == 1013, (path, caught.value.code)
             assert "maintenance" in caught.value.reason
@@ -412,8 +450,10 @@ def test_realtime_cold_start_failure_1013_releases_the_slot(tmp_path) -> None:
 
     gw.ensure_ready = no_wake  # type: ignore[assignment]
     with TestClient(app) as client:
-        with pytest.raises(WebSocketDisconnect) as caught, \
-                client.websocket_connect("/v1/realtime") as ws:
+        with (
+            pytest.raises(WebSocketDisconnect) as caught,
+            client.websocket_connect("/v1/realtime") as ws,
+        ):
             ws.receive_text()
         assert caught.value.code == 1013
         assert gw.active_requests == 0
@@ -429,8 +469,10 @@ def test_lfm3_cold_start_failure_1013_releases_the_slot(tmp_path) -> None:
 
     gw.ensure_ready = no_wake  # type: ignore[assignment]
     with TestClient(app) as client:
-        with pytest.raises(WebSocketDisconnect) as caught, \
-                client.websocket_connect("/v1/realtime-lfm3") as ws:
+        with (
+            pytest.raises(WebSocketDisconnect) as caught,
+            client.websocket_connect("/v1/realtime-lfm3") as ws,
+        ):
             ws.receive_text()
         assert caught.value.code == 1013
         assert gw.active_requests == 0
@@ -440,7 +482,11 @@ def test_lfm3_cold_start_failure_1013_releases_the_slot(tmp_path) -> None:
 # batch worker: _enter_active() is paired in a finally, even on exceptions
 # --------------------------------------------------------------------------- #
 class _BatchClient:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
     async def post(self, url: str, headers: dict, content: bytes, timeout: object):
+        self.calls.append(url)
         raise RuntimeError("upstream exploded")
 
 
@@ -455,7 +501,7 @@ class _WorkerGateway:
         self.low_deferred_rejects = 0
         self._client = _BatchClient()
         self.ready = ready
-        self.errors: list[str] = []
+        self.errors: list[tuple[str, str]] = []
 
     async def ensure_ready(self) -> bool:
         return self.ready
@@ -464,7 +510,7 @@ class _WorkerGateway:
         return None
 
     async def note_backend_error(self, exc: Exception, where: str) -> None:
-        self.errors.append(where)
+        self.errors.append((where, str(exc)))
 
     async def stop_speech_if_running(self, reason: str) -> bool:
         return False
@@ -472,25 +518,39 @@ class _WorkerGateway:
 
 class _WorkerCfg:
     def __init__(self) -> None:
+        self.backend_url = "http://backend.invalid:8080"
         self.speech_stop_for_models: set[str] = set()
 
 
 def _manager(tmp_path: pathlib.Path, gw: _WorkerGateway) -> BatchManager:
-    return BatchManager(tmp_path / "batch", gw, _WorkerCfg(),
-                        lambda request: object(),
-                        lambda config, path, body: False)
+    return BatchManager(
+        tmp_path / "batch",
+        gw,
+        _WorkerCfg(),
+        lambda request: object(),
+        lambda config, path, body: False,
+    )
 
 
 def _item() -> dict:
-    return {"custom_id": "one", "url": "/v1/chat/completions",
-            "body": {"model": MODEL, "messages": []}}
+    return {
+        "custom_id": "one",
+        "url": "/v1/chat/completions",
+        "body": {"model": MODEL, "messages": []},
+    }
 
 
 def test_batch_worker_releases_slot_on_upstream_exception(tmp_path) -> None:
     gw = _WorkerGateway()
-    row = asyncio.run(_manager(tmp_path, gw)._replay_item(_item(), admitted=True))
+    manager = _manager(tmp_path, gw)
+    row = asyncio.run(manager._replay_item(_item(), admitted=True))
+    # The exception must come from the upstream call, not from a missing
+    # cfg.backend_url in the fake: assert the URL reached, the exact message
+    # recorded by note_backend_error, and the message in the replay row.
+    assert gw._client.calls == ["http://backend.invalid:8080/v1/chat/completions"]
+    assert gw.errors == [("batch", "upstream exploded")]
     assert row["response"]["status_code"] == 502
-    assert gw.errors == ["batch"]
+    assert "upstream exploded" in row["response"]["body"]["error"]["message"]
     assert gw.active_requests == 0
 
 
@@ -512,7 +572,8 @@ def test_batch_worker_does_not_increment_on_wake_failure(tmp_path) -> None:
 # the observed CI shape: a long request admitted before the maintenance pause
 # --------------------------------------------------------------------------- #
 async def test_inflight_stream_outlives_maintenance_and_drains_to_zero(
-        tmp_path) -> None:
+    tmp_path,
+) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -541,10 +602,12 @@ async def test_inflight_stream_outlives_maintenance_and_drains_to_zero(
 
     gw, app = _make_app(tmp_path, _SlowUpstream())
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport,
-                                 base_url="http://testserver") as client:
-        task = asyncio.create_task(client.post(
-            "/v1/chat/completions", json=_payload(stream=True)))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        task = asyncio.create_task(
+            client.post("/v1/chat/completions", json=_payload(stream=True))
+        )
         await asyncio.wait_for(entered.wait(), timeout=5)
         assert gw.active_requests == 1
 
@@ -553,8 +616,9 @@ async def test_inflight_stream_outlives_maintenance_and_drains_to_zero(
         assert status["maintenance"]["enabled"] is True
         assert status["active_requests"] == 1  # what CI sees - not a leak
 
-        refused = await client.post("/v1/chat/completions", json=_payload(),
-                                    headers=_priority("low"))
+        refused = await client.post(
+            "/v1/chat/completions", json=_payload(), headers=_priority("low")
+        )
         assert refused.status_code == 503
         assert gw.active_requests == 1  # deferred work adds no slot
 
