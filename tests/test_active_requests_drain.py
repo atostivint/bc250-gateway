@@ -20,6 +20,7 @@ import time
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.responses import StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 
 from batch_api import BatchManager
@@ -270,6 +271,35 @@ def test_stream_client_disconnect_mid_stream_releases_the_slot(tmp_path) -> None
         # StreamingResponse's body generator is closed on response teardown;
         # its finally is what decrements here (the handler already returned).
         assert gw.active_requests == 0
+
+
+async def test_asgi_early_disconnect_releases_the_slot(tmp_path) -> None:
+    # Starlette races stream_response() against listen_for_disconnect(). Even
+    # when the socket is already gone, the body generator is started and its
+    # finally must release the slot - never leave the +1 behind.
+    gw, _app = _make_app(tmp_path, FakeUpstream())
+
+    async def source():
+        yield b"never sent"
+
+    gw.active_requests = 1
+    response = StreamingResponse(proxy._tracked(gw, source()),
+                                 media_type="text/event-stream")
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/", "raw_path": b"/",
+        "query_string": b"", "root_path": "", "headers": [],
+        "client": ("127.0.0.1", 1), "server": ("test", 80),
+    }
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        return None
+
+    await response(scope, receive, send)
+    assert gw.active_requests == 0
 
 
 async def test_tracked_generator_releases_when_cut_before_first_chunk(
