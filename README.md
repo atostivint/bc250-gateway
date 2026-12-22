@@ -215,6 +215,20 @@ exposes `bc250_gateway_maintenance` and
 `bc250_gateway_maintenance_deferred_rejects_total`. Refusals are also counted
 in `bc250_gateway_low_deferred_rejects_total` for low-priority requests only.
 
+`active_requests` in `GET /admin/status` counts admitted work that has not
+finished yet: a non-streaming call until the upstream answers, a streamed SSE
+response until its last chunk or the client closing, a batch line while it is
+replayed, and a low-priority request parked in the admission queue. It does
+**not** count requests refused by maintenance: that gate sits before the
+counter is incremented.
+
+A request admitted **before** the pause is never cancelled. Low-priority
+Hindsight generations typically run 100–260 s, so `active_requests` can stay at
+1 or 2 longer than a CI drain loop's 180 s timeout. That is expected, not a
+leak: deferred requests add nothing to the counter, and it returns to 0 when
+the in-flight generation actually ends. A drain timeout should be treated as
+a warning threshold, not as proof that the gateway is stuck.
+
 `bc250-plug` is a small example power command for Home Assistant (webhook or REST
 token), kept free of credentials: read them from the environment.
 
