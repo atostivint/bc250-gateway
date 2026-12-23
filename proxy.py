@@ -21,6 +21,7 @@ from telemetry import (
     RequestTrace,
     observe_ttft,
     observe_upstream_duration,
+    record_auth_reject,
     record_backend_error,
     record_request,
     resolve_caller,
@@ -318,6 +319,9 @@ def install_proxy(app: FastAPI, gw: Gateway,
     async def proxy(path: str, request: Request) -> Response:
         client = caller(request)
         if client is None:
+            # Refused before RequestTrace exists: count and log the request shape
+            # so a rotated or mismatched key leaves a trace, without the key.
+            record_auth_reject(method=request.method, path=path)
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
         body = await request.body()

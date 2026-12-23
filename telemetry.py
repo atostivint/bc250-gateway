@@ -64,6 +64,7 @@ BACKEND_ERRORS_TOTAL = "backend_errors_total"
 BATCH_REQUESTS_TOTAL = "batch_requests_total"
 REQUESTS_BY_CLIENT_TOTAL = "requests_by_client_total"
 LAST_REQUEST_TIMESTAMP_SECONDS = "last_request_timestamp_seconds"
+AUTH_REJECTS_TOTAL = "auth_rejects_total"
 
 # Latency buckets, seconds: from an in-process cache hit to a cold wake plus a
 # full 300s generation.  Wide and cheap enough to keep the tail visible.
@@ -94,6 +95,9 @@ HELP: dict[str, str] = {
         "Unix epoch of the last request seen from a caller/model pair, for "
         "Grafana topk(5, ...) panels."
     ),
+    AUTH_REJECTS_TOTAL: (
+        "Requests refused by gateway authentication before any caller is known."
+    ),
 }
 
 HISTOGRAM_NAMES: frozenset[str] = frozenset({
@@ -110,6 +114,7 @@ COUNTER_NAMES: frozenset[str] = frozenset({
     BACKEND_ERRORS_TOTAL,
     BATCH_REQUESTS_TOTAL,
     REQUESTS_BY_CLIENT_TOTAL,
+    AUTH_REJECTS_TOTAL,
 })
 
 # -- caller attribution ---------------------------------------------------- #
@@ -543,6 +548,22 @@ def record_backend_error(*, where: str) -> None:
 def record_batch_item(*, model: str | None = None, status: str = "completed") -> None:
     """One batch item finished, labelled by model and outcome."""
     REGISTRY.incr(BATCH_REQUESTS_TOTAL, model=model or "unknown", status=status)
+
+
+def record_auth_reject(*, method: Any, path: Any) -> None:
+    """One request refused by gateway authentication before any caller is known.
+
+    The refusal returns before RequestTrace exists, so without this counter and
+    WARNING line a rotated or mismatched key is completely silent. Only the
+    request shape is recorded: never the Authorization header or any part of
+    the presented token.
+    """
+    REGISTRY.incr(AUTH_REJECTS_TOTAL)
+    LOG.warning(
+        "auth_rejected method=%s path=%s status=401",
+        _plain(method, MAX_CLIENT_CHARS),
+        _plain(path, MAX_PATH_CHARS),
+    )
 
 
 # -- caller attribution ---------------------------------------------------- #

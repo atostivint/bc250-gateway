@@ -482,3 +482,113 @@ def test_a_backend_failure_is_attributed_once() -> None:
             telemetry.REQUESTS_BY_CLIENT_TOTAL, client="claude-desktop",
             model="high-model", priority="high", status_class="5xx") == 1.0
         assert telemetry.recent_requests()[-1]["status"] == 502
+
+
+# --------------------------------------------------------------------------- #
+# auth rejections
+# --------------------------------------------------------------------------- #
+def rejection_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The auth_rejected WARNING lines the gateway emitted, in order."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "bc250-gateway"
+        and record.levelno == logging.WARNING
+        and record.getMessage().startswith("auth_rejected ")
+    ]
+
+
+def test_an_auth_rejection_logs_a_warning_counts_it_and_never_the_token(
+        caplog: pytest.LogCaptureFixture) -> None:
+    clients = [gateway.Client(name="home-assistant", key="k-ha", priority="high")]
+    token = "sk-rotated-secret-token-0123456789"
+    with fresh(), tempfile.TemporaryDirectory() as tmp, \
+            caplog.at_level(logging.WARNING, logger="bc250-gateway"):
+        _gw, client = make_client(pathlib.Path(tmp), FakeUpstream(), clients=clients)
+        assert "bc250_gateway_auth_rejects_total" not in client.get("/metrics").text
+
+        answer = client.post("/v1/chat/completions",
+                             json={"model": "high-model", "messages": []},
+                             headers={"authorization": f"Bearer {token}",
+                                      "x-bc250-client": "stranger"})
+        assert answer.status_code == 401
+        assert answer.json() == {"error": "unauthorized"}
+
+        lines = rejection_lines(caplog)
+        assert len(lines) == 1
+        assert lines[0] == ("auth_rejected method=POST "
+                            "path=v1/chat/completions status=401")
+        assert token not in lines[0] and "Bearer" not in lines[0]
+        assert token not in caplog.text
+        assert telemetry.counter(telemetry.AUTH_REJECTS_TOTAL) == 1.0
+        # Still refused before attribution: no ring buffer entry.
+        assert telemetry.recent_requests() == []
+
+        body = client.get("/metrics").text
+        assert "bc250_gateway_auth_rejects_total 1" in body
+        assert body.count("# TYPE bc250_gateway_auth_rejects_total counter") == 1
+
+
+def test_a_valid_key_does_not_count_as_an_auth_rejection(
+        caplog: pytest.LogCaptureFixture) -> None:
+    clients = [gateway.Client(name="home-assistant", key="k-ha", priority="high")]
+    with fresh(), tempfile.TemporaryDirectory() as tmp, \
+            caplog.at_level(logging.WARNING, logger="bc250-gateway"):
+        _gw, client = make_client(pathlib.Path(tmp), FakeUpstream(), clients=clients)
+        answer = client.post("/v1/chat/completions",
+                             json={"model": "high-model", "messages": []},
+                             headers={"authorization": "Bearer k-ha"})
+        assert answer.status_code == 200
+        assert telemetry.counter(telemetry.AUTH_REJECTS_TOTAL) == 0.0
+        assert "bc250_gateway_auth_rejects_total" not in client.get("/metrics").text
+        assert rejection_lines(caplog) == []
+
+
+def test_a_hostile_path_cannot_forge_or_grow_the_auth_rejection_line(
+        caplog: pytest.LogCaptureFixture) -> None:
+    clients = [gateway.Client(name="home-assistant", key="k-ha", priority="high")]
+    hostile = "/v1/forged%09status=200%20" + "a" * 500
+    with fresh(), tempfile.TemporaryDirectory() as tmp, \
+            caplog.at_level(logging.WARNING, logger="bc250-gateway"):
+        _gw, client = make_client(pathlib.Path(tmp), FakeUpstream(), clients=clients)
+        answer = client.post(hostile,
+                             json={"model": "high-model", "messages": []})
+        assert answer.status_code == 401
+
+        lines = rejection_lines(caplog)
+        assert len(lines) == 1
+        parts = lines[0].split()
+        # Whitespace and control characters are folded, so the line keeps its
+        # four fields whatever the client put in the URL.
+        assert len(parts) == 4
+        assert parts[0] == "auth_rejected"
+        assert parts[1] == "method=POST"
+        assert parts[3] == "status=401"
+        assert parts[2].startswith("path=v1/forged")
+        path_value = parts[2][len("path="):]
+        assert len(path_value) <= telemetry.MAX_PATH_CHARS
+        assert all(ch.isprintable() and not ch.isspace() for ch in path_value)
+        assert "\n" not in lines[0] and "\r" not in lines[0]
+        assert "status=200 status=401" not in lines[0]
+        assert "status=200_" in parts[2]
+
+
+def test_auth_reject_sanitises_newlines_and_bounds_any_value(
+        caplog: pytest.LogCaptureFixture) -> None:
+    with fresh(), caplog.at_level(logging.WARNING, logger="bc250-gateway"):
+        telemetry.record_auth_reject(
+            method="POST\nlevel=ERROR",
+            path="v1/x\nstatus=200\r\n" + "b" * 500 + "\x00\x1b[31m",
+        )
+        lines = rejection_lines(caplog)
+        assert len(lines) == 1
+        line = lines[0]
+        parts = line.split()
+        assert len(parts) == 4
+        assert parts[0] == "auth_rejected"
+        assert parts[1] == "method=POST_level=ERROR"
+        assert parts[3] == "status=401"
+        path_value = parts[2][len("path="):]
+        assert len(path_value) == telemetry.MAX_PATH_CHARS
+        assert all(ch.isprintable() and not ch.isspace() for ch in path_value)
+        assert telemetry.counter(telemetry.AUTH_REJECTS_TOTAL) == 1.0
