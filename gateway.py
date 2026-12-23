@@ -69,6 +69,7 @@ from proxy import (
 from scheduler import QueueTimeout, Scheduler, Ticket
 from speech import (SpeechMixin, _bridge_realtime, _wait_for_speech, install_lfm3_realtime,
                     install_realtime)
+from telemetry import record_auth_reject
 
 LOG = logging.getLogger("bc250-gateway")
 
@@ -303,7 +304,14 @@ def build_app(gw: Gateway) -> FastAPI:
     app = FastAPI(title="bc250-gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
     def caller(request: Request) -> Client | None:
-        return resolve_client(cfg, request.headers.get("authorization", ""))
+        client = resolve_client(cfg, request.headers.get("authorization", ""))
+        if client is None:
+            # Every HTTP surface (proxy, models cache, batch API, admin) resolves
+            # through this one closure, so each refusal is counted and logged
+            # here, before any caller or credential material is attributed.
+            record_auth_reject(method=request.method,
+                               path=request.url.path.lstrip("/"))
+        return client
 
     def resolve_ws_client(headers: Any) -> Client | None:
         return resolve_client(cfg, headers.get("authorization", ""))

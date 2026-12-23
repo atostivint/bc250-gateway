@@ -284,6 +284,11 @@ What it does, and does not:
 | `POST /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content` | upload, inspect and download a batch input file (`[batch] enabled` only) |
 | `POST /v1/batches`, `GET /v1/batches`, `GET /v1/batches/{id}`, `POST /v1/batches/{id}/cancel` | OpenAI batch jobs; they go through the same queue, priority and off-peak rules as any other request |
 
+Every gateway authentication refusal (an HTTP 401 on any route, or a Realtime
+WebSocket closed with code 1008) logs one `auth_rejected method=... path=...
+status=...` WARNING and increments `bc250_gateway_auth_rejects_total`; the
+presented key is never logged.
+
 Request headers supported on `/v1/*`:
 
 - `X-BC250-No-Wake: 1` — return `503` immediately if the node is not `ready` (for cloud fallback).

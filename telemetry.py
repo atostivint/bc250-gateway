@@ -550,19 +550,21 @@ def record_batch_item(*, model: str | None = None, status: str = "completed") ->
     REGISTRY.incr(BATCH_REQUESTS_TOTAL, model=model or "unknown", status=status)
 
 
-def record_auth_reject(*, method: Any, path: Any) -> None:
+def record_auth_reject(*, method: Any, path: Any, status: Any = 401) -> None:
     """One request refused by gateway authentication before any caller is known.
 
     The refusal returns before RequestTrace exists, so without this counter and
     WARNING line a rotated or mismatched key is completely silent. Only the
     request shape is recorded: never the Authorization header or any part of
-    the presented token.
+    the presented token. ``status`` is 401 for HTTP or the 1008 WebSocket close
+    code on the Realtime routes.
     """
     REGISTRY.incr(AUTH_REJECTS_TOTAL)
     LOG.warning(
-        "auth_rejected method=%s path=%s status=401",
+        "auth_rejected method=%s path=%s status=%s",
         _plain(method, MAX_CLIENT_CHARS),
         _plain(path, MAX_PATH_CHARS),
+        _plain(status, 8),
     )
 
 
