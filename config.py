@@ -277,6 +277,27 @@ class Config:
     # au lieu de le bloquer indefiniment.
     batch_adapter_result_timeout_s: float = 24 * 3600.0
 
+    # Cache de slots KV (auto save/restore des prefixes systeme + tools a
+    # travers les swaps llama-swap, voir [slot_cache] et slot_cache.py).
+    # Opt-in : exige enabled = true ET un slot_save_path non vide (le meme
+    # chemin que --slot-save-path cote llama-server). Fail-open partout.
+    slot_cache_enabled: bool = False
+    slot_cache_path: str = "/var/lib/bc250/slot-cache"
+    slot_cache_state_file: str = ""
+    slot_cache_min_prompt_tokens: int = 2000
+    slot_cache_idle_delay_s: float = 15.0
+    slot_cache_flush_timeout_s: float = 10.0
+    slot_cache_restore_timeout_s: float = 8.0
+    slot_cache_save_timeout_s: float = 60.0
+    slot_cache_load_timeout_s: float = 180.0
+    slot_cache_cold_after_idle_s: float = 55.0
+    slot_cache_max_files: int = 4
+    slot_cache_max_bytes: int = 1_500_000_000
+    slot_cache_slot: int = 0
+    slot_cache_url_template: str = "{backend_url}/upstream/{model}/slots/{slot}"
+    slot_cache_evict_command: list[str] = field(default_factory=list)
+    slot_cache_estimated_bytes_per_token: int = 65536
+
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
     reasoning_chat_template_disable: set[str] = field(default_factory=set)
@@ -415,6 +436,42 @@ class Config:
             1.0, float(ba.get("adapter_timeout_s", c.batch_adapter_timeout_s)))
         c.batch_adapter_result_timeout_s = max(
             1.0, float(ba.get("adapter_result_timeout_s", c.batch_adapter_result_timeout_s)))
+
+        sc = raw.get("slot_cache", {})
+        if not isinstance(sc, dict):
+            LOG.warning("[slot_cache] must be a table: ignored")
+            sc = {}
+        c.slot_cache_enabled = bool(sc.get("enabled", c.slot_cache_enabled))
+        # slot_save_path est le nom canonique (drapeau llama-server) ; cache_dir
+        # reste accepte comme alias. Vide = cache desactive.
+        raw_path = sc.get("slot_save_path", sc.get("cache_dir", ""))
+        c.slot_cache_path = str(raw_path or "").strip()
+        c.slot_cache_state_file = str(sc.get("state_file", c.slot_cache_state_file) or "").strip()
+        c.slot_cache_min_prompt_tokens = max(
+            0, int(sc.get("min_prompt_tokens", c.slot_cache_min_prompt_tokens)))
+        c.slot_cache_idle_delay_s = max(
+            0.0, float(sc.get("idle_delay_s", c.slot_cache_idle_delay_s)))
+        c.slot_cache_flush_timeout_s = max(
+            0.1, float(sc.get("flush_timeout_s", c.slot_cache_flush_timeout_s)))
+        c.slot_cache_restore_timeout_s = max(
+            0.1, float(sc.get("restore_timeout_s", c.slot_cache_restore_timeout_s)))
+        c.slot_cache_save_timeout_s = max(
+            0.1, float(sc.get("save_timeout_s", c.slot_cache_save_timeout_s)))
+        c.slot_cache_load_timeout_s = max(
+            0.0, float(sc.get("load_timeout_s", c.slot_cache_load_timeout_s)))
+        c.slot_cache_cold_after_idle_s = max(
+            0.0, float(sc.get("cold_after_idle_s", c.slot_cache_cold_after_idle_s)))
+        c.slot_cache_max_files = max(0, int(sc.get("max_files", c.slot_cache_max_files)))
+        c.slot_cache_max_bytes = max(0, int(sc.get("max_bytes", c.slot_cache_max_bytes)))
+        c.slot_cache_slot = max(0, int(sc.get("slot", c.slot_cache_slot)))
+        c.slot_cache_url_template = str(
+            sc.get("url_template", c.slot_cache_url_template) or c.slot_cache_url_template)
+        evict = sc.get("evict_command", c.slot_cache_evict_command)
+        c.slot_cache_evict_command = [str(x) for x in evict] if isinstance(evict, list) else []
+        c.slot_cache_estimated_bytes_per_token = max(
+            1, int(sc.get("estimated_bytes_per_token", c.slot_cache_estimated_bytes_per_token)))
+        if c.slot_cache_enabled and not c.slot_cache_path:
+            LOG.warning("[slot_cache] enabled = true but slot_save_path is empty: disabled")
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))

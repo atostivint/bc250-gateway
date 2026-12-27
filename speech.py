@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed
 
 from maintenance import defer_if_maintenance
 from power import PowerError
+from telemetry import record_auth_reject
 from vad import get_vad
 
 if TYPE_CHECKING:
@@ -193,6 +194,7 @@ def install_realtime(app: FastAPI, gw: Gateway,
         """Bridge OpenAI Realtime WebSocket to speech-to-speech, or to LFM3."""
         client = resolve_ws_client(websocket.headers)
         if client is None:
+            record_auth_reject(method="WEBSOCKET", path="v1/realtime", status=1008)
             await websocket.close(code=1008, reason="unauthorized")
             return
         if await _maintenance_closes(gw, websocket):
@@ -555,6 +557,7 @@ def install_lfm3_realtime(app: FastAPI, gw: Gateway,
     @app.websocket("/v1/realtime-lfm3")
     async def realtime_lfm3(websocket: WebSocket) -> None:
         if resolve_ws_client(websocket.headers) is None:
+            record_auth_reject(method="WEBSOCKET", path="v1/realtime-lfm3", status=1008)
             await websocket.close(code=1008, reason="unauthorized")
             return
         if await _maintenance_closes(gw, websocket):

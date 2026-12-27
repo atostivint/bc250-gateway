@@ -17,6 +17,7 @@ from config import apply_reasoning_defaults
 from maintenance import defer_if_maintenance, deferred_payload, deferred_response
 from power import wake_failure_payload
 from scheduler import QueueTimeout, Ticket
+from slot_cache import StreamUsageTap, parse_prompt_tokens
 from telemetry import (
     RequestTrace,
     observe_ttft,
@@ -127,21 +128,57 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
                            body: bytes, model: str | None = None,
                            priority: str = "high",
                            trace: RequestTrace | None = None,
-                           served: dict[str, bool] | None = None):
+                           served: dict[str, bool] | None = None,
+                           slot: Any = None):
     """Relay the upstream body, commenting until its first byte lands.
 
     The wait covers both halves of the TTFT: the response headers (llama-swap
     accepts the socket but answers only once the model is loaded) and the first
     body chunk. Once real bytes flow the comments stop, so the relay is byte for
     byte what the backend sent.
+
+    `slot` (optional, SlotContext) enables auto slot-cache for this exchange:
+    a cold model gets its saved prefix restored before the request is opened
+    (the same ': bc250-loading' comments keep the SSE socket warm meanwhile),
+    and a completed 200 stream feeds after_response(); every other exit aborts.
+    All slot-cache work is fail-open and never raises into the relay.
     """
     started = time.monotonic()
     status: int | None = None
+    slot_mgr = getattr(gw, "slot_cache", None)
+    tap = StreamUsageTap() if (slot is not None and slot_mgr is not None) else None
+    slot_finished = slot is None or slot_mgr is None
+    if not slot_finished and model:
+        epoch = (getattr(gw, "wakes", 0), getattr(gw, "ready_since", 0.0))
+        ready = asyncio.ensure_future(slot_mgr.ensure_ready(model, slot, epoch=epoch))
+        async for comment in _loading_ticks(ready, started):
+            yield comment
+        if ready.done() and not ready.cancelled():
+            try:
+                ready.result()
+            except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                LOG.debug("slot cache ensure_ready error ignored: %s", exc)
     cm = gw._client.stream(method, url, headers=headers, content=body,
                            timeout=httpx.Timeout(connect=10.0, read=None,
                                                  write=60.0, pool=5.0))
     enter = asyncio.ensure_future(cm.__aenter__())
     failure: httpx.RequestError | None = None
+
+    def finish_slot(ok: bool) -> None:
+        nonlocal slot_finished
+        if slot_finished or slot is None or slot_mgr is None:
+            return
+        slot_finished = True
+        try:
+            if ok:
+                slot_mgr.after_response(model, slot,
+                                        prompt_tokens=(tap.tokens() if tap is not None else None),
+                                        ok=True)
+            else:
+                slot_mgr.abort(model, slot)
+        except Exception as exc:  # noqa: BLE001 - fail-open by contract
+            LOG.debug("slot cache stream finish ignored: %s", exc)
+
     try:
         async for comment in _loading_ticks(enter, started):
             yield comment
@@ -155,6 +192,7 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
         if trace is not None:
             trace.note_status(status)
         if r.status_code >= 400:
+            finish_slot(False)
             detail = (await r.aread()).decode(errors="replace")
             yield f"event: error\ndata: {json.dumps({'status': r.status_code, 'detail': detail[:2000]})}\n\n".encode()
             return
@@ -172,14 +210,23 @@ async def _stream_upstream(gw: Gateway, method: str, url: str, headers: dict[str
         if trace is not None:
             trace.note_ttft(ttft)
         try:
-            yield first.result()
+            first_chunk = first.result()
         except StopAsyncIteration:
+            finish_slot(True)
             return
+        if tap is not None:
+            tap.feed(first_chunk)
+        yield first_chunk
         async for chunk in chunks:
+            if tap is not None:
+                tap.feed(chunk)
             yield chunk
+        finish_slot(True)
     except httpx.RequestError as exc:
         failure = exc
     finally:
+        if not slot_finished:
+            finish_slot(False)
         await _release_upstream(enter, cm)
         # End of the exchange, success or failure: how long the backend held us,
         # and the one admitted request this stream accounts for.
@@ -200,20 +247,23 @@ async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
                              headers: dict[str, str], body: bytes,
                              model: str | None = None,
                              trace: RequestTrace | None = None,
-                             served: dict[str, bool] | None = None):
+                             served: dict[str, bool] | None = None,
+                             slot: Any = None):
     """Relay the stream once a slot is held, waking the node single-flight if needed."""
     if gw.state != "ready":
         if priority == "low" and not gw.cfg.low_can_wake:
             yield sse_error(low_wake_refusal())
             return
         async for chunk in _wake_then_stream(gw, method, url, headers, body, model=model,
-                                             priority=priority, trace=trace, served=served):
+                                             priority=priority, trace=trace, served=served,
+                                             slot=slot):
             yield chunk
         return
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
     async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
-                                        priority=priority, trace=trace, served=served):
+                                        priority=priority, trace=trace, served=served,
+                                        slot=slot):
         yield chunk
 
 
@@ -235,11 +285,13 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
                              headers: dict[str, str], body: bytes,
                              model: str | None = None,
                              trace: RequestTrace | None = None,
-                             served: dict[str, bool] | None = None):
+                             served: dict[str, bool] | None = None,
+                             slot: Any = None):
     """Wait for an admission ticket, keeping the SSE socket warm while parked."""
     if not gw.sched.enabled:
         async for chunk in _stream_when_ready(gw, priority, method, url, headers, body,
-                                              model=model, trace=trace, served=served):
+                                              model=model, trace=trace, served=served,
+                                              slot=slot):
             yield chunk
         return
 
@@ -283,7 +335,8 @@ async def _admit_then_stream(gw: Gateway, priority: str, method: str, url: str,
 
     try:
         async for chunk in _stream_when_ready(gw, priority, method, url, headers, body,
-                                              model=model, trace=trace, served=served):
+                                              model=model, trace=trace, served=served,
+                                              slot=slot):
             yield chunk
     finally:
         ticket.release()
@@ -293,7 +346,8 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
                             body: bytes, model: str | None = None,
                             priority: str = "high",
                             trace: RequestTrace | None = None,
-                            served: dict[str, bool] | None = None):
+                            served: dict[str, bool] | None = None,
+                            slot: Any = None):
     """Emit SSE comments while the machine boots, then the real stream."""
     started = time.monotonic()
     result: dict[str, bool] = {"ok": False}
@@ -306,7 +360,8 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
     if model and model in gw.cfg.speech_stop_for_models:
         await gw.stop_speech_if_running(f"model {model}")
     async for chunk in _stream_upstream(gw, method, url, headers, body, model=model,
-                                        priority=priority, trace=trace, served=served):
+                                        priority=priority, trace=trace, served=served,
+                                        slot=slot):
         yield chunk
 
 
@@ -419,6 +474,18 @@ def install_proxy(app: FastAPI, gw: Gateway,
         if apply_reasoning_defaults(gw.cfg, path, payload):
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
+        # Auto slot-cache (opt-in, fail-open): the context is only a
+        # fingerprint + counters, no I/O happens here. None for every path,
+        # endpoint or config that does not take part.
+        slot_mgr = getattr(gw, "slot_cache", None)
+        slot = None
+        if slot_mgr is not None:
+            try:
+                slot = slot_mgr.prepare(req_model, path, payload)
+            except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                LOG.debug("slot cache prepare ignored: %s", exc)
+                slot = None
+
         gw.requests_by_priority[priority] += 1
         # Admission alone is not a served request: the idle clock moves only
         # once the upstream answered < 500 (see the finally below and, for
@@ -447,7 +514,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 return StreamingResponse(
                     _tracked(gw, _admit_then_stream(gw, priority, request.method, url,
                                                     fwd_headers, body, req_model,
-                                                    trace=trace, served=served),
+                                                    trace=trace, served=served, slot=slot),
                              priority=priority, trace=trace, served=served),
                     media_type="text/event-stream",
                     headers=stream_headers,
@@ -495,25 +562,53 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 if req_model and req_model in cfg.speech_stop_for_models:
                     await gw.stop_speech_if_running(f"model {req_model}")
 
+                # Auto slot-cache: the model is loaded and admitted, restore a
+                # saved prefix if it is cold BEFORE the completion is relayed.
+                # ensure_ready is fail-open and time-bounded by its own config.
+                slot_pending = slot is not None and slot_mgr is not None
                 try:
-                    r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
-                                                 timeout=httpx.Timeout(600.0, connect=10.0))
-                except httpx.RequestError as exc:
-                    record_backend_error(where="proxy")
-                    await gw.note_backend_error(exc, "proxy")
-                    trace.finish(502)
-                    return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
-                status = r.status_code
-                out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
-                if req_model and r.status_code < 400:
-                    # A served request means the backend now holds that model in
-                    # VRAM: the queue can aim its next admission at it instead of
-                    # at whatever it assumed from the previous grant.
-                    gw.sched.note_loaded_model(req_model)
-                if is_v1:
-                    out_headers["x-bc250-state"] = "ready" if was_ready_at_entry else "woken"
-                    out_headers["x-bc250-wake-ms"] = str(wake_ms)
-                return Response(r.content, status_code=r.status_code, headers=out_headers)
+                    if slot_pending:
+                        try:
+                            epoch = (getattr(gw, "wakes", 0), getattr(gw, "ready_since", 0.0))
+                            await slot_mgr.ensure_ready(req_model, slot, epoch=epoch)
+                        except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                            LOG.debug("slot cache ensure_ready ignored: %s", exc)
+                    try:
+                        r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
+                                                     timeout=httpx.Timeout(600.0, connect=10.0))
+                    except httpx.RequestError as exc:
+                        record_backend_error(where="proxy")
+                        await gw.note_backend_error(exc, "proxy")
+                        trace.finish(502)
+                        return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
+                    status = r.status_code
+                    if slot_pending:
+                        slot_pending = False
+                        try:
+                            if 200 <= r.status_code < 300:
+                                slot_mgr.after_response(
+                                    req_model, slot,
+                                    prompt_tokens=parse_prompt_tokens(r.content), ok=True)
+                            else:
+                                slot_mgr.abort(req_model, slot)
+                        except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                            LOG.debug("slot cache after_response ignored: %s", exc)
+                    out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
+                    if req_model and r.status_code < 400:
+                        # A served request means the backend now holds that model in
+                        # VRAM: the queue can aim its next admission at it instead of
+                        # at whatever it assumed from the previous grant.
+                        gw.sched.note_loaded_model(req_model)
+                    if is_v1:
+                        out_headers["x-bc250-state"] = "ready" if was_ready_at_entry else "woken"
+                        out_headers["x-bc250-wake-ms"] = str(wake_ms)
+                    return Response(r.content, status_code=r.status_code, headers=out_headers)
+                finally:
+                    if slot_pending and slot is not None and slot_mgr is not None:
+                        try:
+                            slot_mgr.abort(req_model, slot)
+                        except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                            LOG.debug("slot cache abort ignored: %s", exc)
             finally:
                 if ticket is not None:
                     ticket.release()

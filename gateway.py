@@ -67,8 +67,10 @@ from proxy import (
     sse_error,
 )
 from scheduler import QueueTimeout, Scheduler, Ticket
+from slot_cache import SlotCacheManager
 from speech import (SpeechMixin, _bridge_realtime, _wait_for_speech, install_lfm3_realtime,
                     install_realtime)
+from telemetry import record_auth_reject
 
 LOG = logging.getLogger("bc250-gateway")
 
@@ -114,6 +116,7 @@ __all__ = [
     "PowerError",
     "QueueTimeout",
     "Scheduler",
+    "SlotCacheManager",
     "Ticket",
     "_admit_then_stream",
     "_bridge_realtime",
@@ -197,6 +200,9 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # affinity_max_skips and model_slots are read there, and a scheduler built
         # without them silently ignores the whole model-aware admission.
         self.sched = Scheduler.from_config(cfg)
+        # Auto slot-cache (opt-in, [slot_cache]) : save/restore des prefixes
+        # systeme + tools a travers les swaps llama-swap. Desactive par defaut.
+        self.slot_cache = SlotCacheManager(cfg)
         self._models_cache: dict[str, Any] | None = None
         self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()
@@ -293,6 +299,7 @@ async def _shutdown_app(app: FastAPI, gw: Gateway) -> None:
     if task:
         task.cancel()
     await flush_batch_store(app)
+    await gw.slot_cache.close()
     await gw.recycle_upstream_client("shutdown")
 
 # --------------------------------------------------------------------------- #
@@ -303,7 +310,14 @@ def build_app(gw: Gateway) -> FastAPI:
     app = FastAPI(title="bc250-gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
     def caller(request: Request) -> Client | None:
-        return resolve_client(cfg, request.headers.get("authorization", ""))
+        client = resolve_client(cfg, request.headers.get("authorization", ""))
+        if client is None:
+            # Every HTTP surface (proxy, models cache, batch API, admin) resolves
+            # through this one closure, so each refusal is counted and logged
+            # here, before any caller or credential material is attributed.
+            record_auth_reject(method=request.method,
+                               path=request.url.path.lstrip("/"))
+        return client
 
     def resolve_ws_client(headers: Any) -> Client | None:
         return resolve_client(cfg, headers.get("authorization", ""))

@@ -103,6 +103,34 @@ low_batch_interval_s = 0.0
 # adapter_result_timeout_s = 86400.0  # attente max d'un résultat côté requête
 #                                     # cliente (une nuit entière)
 
+# Auto slot-cache : save/restore automatique du préfixe système + définitions
+# d'outils d'une requête /v1/chat/completions à travers les swaps llama-swap
+# (llama-server reçoit --slot-save-path mais ne déclenche jamais /slots/N
+# action=save|restore de lui-même). DÉSACTIVÉ PAR DÉFAUT (opt-in) : exige
+# enabled = true ET un slot_save_path non vide, identique au --slot-save-path
+# de llama-server. Entièrement fail-open : un save/restore qui échoue ou
+# dépasse son timeout n'échoue ni ne bloque jamais une requête utilisateur.
+# Détails, quotas et limites : docs/slot-cache.md.
+# [slot_cache]
+# enabled = true
+# slot_save_path = "/var/lib/bc250/slot-cache"  # omis ou vide = désactivé
+# state_file = ""              # index JSON ; vide = slot-cache-index.json à côté de models_cache
+# min_prompt_tokens = 2000     # seuil (usage.prompt_tokens ou estimation) avant de sauvegarder
+# idle_delay_s = 15.0          # secondes d'inactivité avant le save en arrière-plan
+# flush_timeout_s = 10.0       # borne du save déclenché juste avant un changement de modèle
+# restore_timeout_s = 8.0      # borne du POST restore (une fois le modèle chargé)
+# save_timeout_s = 60.0        # borne du POST save en arrière-plan
+# load_timeout_s = 180.0       # borne du GET warmup qui déclenche le chargement llama-swap (0 = pas de warmup)
+# cold_after_idle_s = 55.0     # au-delà, le modèle est réputé déchargé (à aligner sur unloadTimeout de llama-swap ; 0 = désactivé)
+# max_files = 4                # quota : fichiers gw-*.bin gardés (0 = ne rien garder)
+# max_bytes = 1500000000       # quota : taille cumulée (0 = pas de plafond)
+# slot = 0                     # slot llama-server ciblé
+# url_template = "{backend_url}/upstream/{model}/slots/{slot}"  # route upstream de llama-swap v273
+# evict_command = []           # argv optionnel pour supprimer physiquement un fichier évincé en mode remote ;
+#                              # placeholders {path}, {filename}, {cache_dir}. Ex. :
+#                              # ["ssh", "-i", "/var/lib/bc250-gateway/keys/id_ed25519", "infra@10.0.0.10", "sudo -n rm -f --", "{path}"]
+# estimated_bytes_per_token = 65536  # taille estimée si la réponse save ne fournit pas n_written
+
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
 # ⚠️ Adresse IP : poser une réservation DHCP eero pour la carte, sinon un bail
