@@ -45,6 +45,12 @@ queue), `batch_api.py` (OpenAI batch endpoints) and `metrics.py` (Prometheus).
   fires; the real stream follows untouched.
 - **`/v1/models` from a disk cache**, so a dashboard polling the model list never
   costs 70 W.
+- **Auto slot-cache (opt-in, `[slot_cache]`)**: a stable `sha256[:12]` fingerprint
+  of a chat request's system messages + tool definitions drives
+  `/slots/<id>?action=save` after a successful large turn and
+  `?action=restore` after a llama-swap reload, before the next completion is
+  relayed. Bounded, LRU-capped and fail-open: a slot-cache error never fails or
+  parks a request. Disabled unless `enabled = true` and `slot_save_path` is set.
 - **Three-stage sleep**: graceful shutdown command → wait until the host stops
   answering `/health` → wait `plug_off_grace` seconds (90 by default) → *then*
   the power-off command. Cutting the 12 V on a live OS is a cold yank on its
@@ -127,6 +133,11 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[batch] adapter_wait_s` / `adapter_max_group` | how long the batch adapter waits to coalesce requests and how many it groups per call |
 | `[batch] adapter_timeout_s` | how long the adapter waits for the batch it queued before cancelling it and answering a `502` with a diagnostic (default `1800`) |
 | `[batch] adapter_result_timeout_s` | overall bound on the client request waiting for that result (default `86400`, one night: a batch may wait for the whole off-peak window) |
+| `[slot_cache] enabled` / `slot_save_path` | **opt-in** auto save/restore of the system+tools prefix KV across llama-swap swaps (default `false`). `slot_save_path` must be the `--slot-save-path` llama-server got and must be non-empty; absent/empty disables the feature. See *Auto slot-cache* below |
+| `[slot_cache] min_prompt_tokens` / `idle_delay_s` | threshold on `usage.prompt_tokens` (or the chars/4 estimate when no usage is sent) before a save is considered (default `2000`), and idle debounce before the background save (default `15`) |
+| `[slot_cache] restore_timeout_s` / `save_timeout_s` / `load_timeout_s` | hard bounds for `POST restore` (default `8`), the background `POST save` (default `60`) and the warmup `GET` that triggers llama-swap's model load (default `180`; `0` skips the warmup). `flush_timeout_s` bounds a save flushed right before a model swap (default `10`) |
+| `[slot_cache] max_files` / `max_bytes` | disk quota for `gw-*.bin` files (default `4` / `1500000000`): LRU eviction, never the just-saved file unless it alone exceeds the byte cap |
+| `[slot_cache] state_file` / `slot` / `url_template` / `evict_command` / `cold_after_idle_s` / `estimated_bytes_per_token` | remote index file (default next to `models_cache`), target slot (`0`), slot endpoint template (`{backend_url}/upstream/{model}/slots/{slot}`), optional argv run to physically delete an evicted file in remote mode, idle age treated as unloaded (default `55`, align with llama-swap `unloadTimeout`), size estimate when `n_written` is missing |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
 | `[realtime_lfm3] base_url` / `model` | optional dedicated Realtime WebSocket on `/v1/realtime-lfm3`; `clients = [...]` also routes those client names on `/v1/realtime` to LFM3 without an URL change — leaves the Conduit bridge for everyone else |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
@@ -267,6 +278,69 @@ What it does, and does not:
   request of the queue, so a model with a steady stream of requests cannot hold
   the slots forever.
 
+### Auto slot-cache (opt-in)
+
+llama-server is started with `--slot-save-path /var/lib/bc250/slot-cache` but
+never calls `/slots/<id>?action=save|restore` on its own: the cache stays empty
+and every llama-swap swap pays the full prefill again (measured on the card:
+Qwen3.6 TTFT 14.50 s -> 1.89 s and Muse 63.23 s -> 3.08 s cold restore, 0.29 /
+0.87 s hot). The gateway fills that gap:
+
+```toml
+[slot_cache]
+enabled = true
+slot_save_path = "/var/lib/bc250/slot-cache"   # same value as --slot-save-path
+min_prompt_tokens = 2000
+idle_delay_s = 15.0
+max_files = 4
+max_bytes = 1500000000
+```
+
+- **Stable fingerprint.** `sha256[:12]` of `(model, system/developer messages,
+  tools)`, canonical JSON, never the user/assistant/tool content. File name is
+  `gw-<sanitised model>-<hash>.bin`; only plain `gw-*.bin` basenames are ever
+  sent to the backend or deleted.
+- **Save.** After a successful `2xx` `/v1/chat/completions` whose
+  `usage.prompt_tokens` (or chars/4 estimate when absent, e.g. a stream without
+  usage) reaches `min_prompt_tokens`, a candidate is kept for `idle_delay_s`.
+  The background save runs on its own short-timeout HTTP client, never on the
+  request path. A pending candidate is also flushed, bounded by
+  `flush_timeout_s`, just before a request for another model triggers the swap.
+  Already-cached prefixes are not rewritten.
+- **Restore.** A model is cold when it is not the last served model, when the
+  backend epoch changed (`(wakes, ready_since)` -> wake/restart), or after
+  `cold_after_idle_s` without traffic (llama-swap's idle unload). A cold request
+  whose file is in the cache first `GET`s the model's `slots` list (this is the
+  llama-swap upstream route that triggers the load; streaming clients keep
+  receiving `: bc250-loading Ns` comments meanwhile), then `POST`s
+  `?action=restore` with a short timeout, all **before** the completion is
+  relayed. No entry -> normal request. A restore failure drops the stale entry
+  and the request proceeds normally.
+- **Fail-open, always.** Every slot HTTP call has a hard timeout (load, restore,
+  save, flush), exceptions are logged and swallowed, and even a bug inside the
+  manager cannot fail or park a request (the proxy wraps every call). Only
+  `/v1/chat/completions` participates; `/v1/completions`, embeddings and all
+  other paths pass through untouched.
+- **Quotas & eviction.** At most `max_files` files and `max_bytes` cumulated;
+  least-recently-used (last save or last successful restore) go first. When
+  `slot_save_path` is a local directory (gateway co-located with llama-server,
+  or the volume mounted) the directory is authoritative and eviction unlinks the
+  file. **Remote mode** (gateway pod in k3s, cache on the card): the gateway
+  cannot see the card's disk, so it keeps a persistent index fed by the save
+  replies (`n_written`, or `estimated_bytes_per_token` when missing). Eviction
+  removes the entry; the physical file is deleted only if `evict_command` is
+  configured (argv with `{path}` / `{filename}` / `{cache_dir}`), otherwise it
+  is left to the card's `systemd-tmpfiles` TTL (7 days). Configure
+  `evict_command` if the 1.5 GB cap must hold on the card's NVMe.
+- **Observability.** `/admin/status` exposes `slot_cache`: mode, warm model,
+  entries with sizes and LRU timestamps, pending models, counters (`saves`,
+  `save_failures`, `restores`, `restore_misses`, `restore_failures`,
+  `warmup_failures`, `evictions`, `skipped_small`, `skipped_cached`) and
+  `last_save` / `last_restore`.
+
+Full design, configuration reference, quotas and the real-card TTFT measurement
+protocol/limits live in [`docs/slot-cache.md`](docs/slot-cache.md).
+
 ## Endpoints
 
 | Path | Purpose |
@@ -275,7 +349,7 @@ What it does, and does not:
 | `GET /v1/models` | served live when awake, from cache when asleep |
 | `GET /health` | gateway liveness (not the backend's) |
 | `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, `bc250_gateway_active_speech_sessions`, `bc250_gateway_speech_running`, UMA check) |
-| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision |
+| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision, `slot_cache` snapshot |
 | `POST /admin/wake` / `POST /admin/sleep` | manual control. `POST /admin/wake?model=<id>` also prewarms the model, in the background by default; add `wait=1` (or `{"wait": true}` in the body) to wait for it. The `prewarm` field then reads `started`, `done`, `failed`, `skipped` (already loaded) or `unknown_model` |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
 | `POST /admin/maintenance` | pause all inference for a bounded window; `{"enabled": false}` releases it early (see Maintenance mode) |
@@ -311,6 +385,14 @@ A private image needs a `docker-registry` pull secret in the namespace.
   Use `stream: true`, or set the client's read timeout above that.
 - **Wake depends on whatever controls the socket.** A cloud integration means no
   internet, no wake. Prefer local control when you have the choice.
+- **Auto slot-cache is best-effort by design.** It never blocks or fails a
+  request, which also means a timeout or a full disk silently loses a cache
+  entry (fail-open). In remote mode (cache directory not visible from the
+  gateway) physical deletion of an evicted file needs `evict_command`; otherwise
+  the index is capped but the card's files wait for its `systemd-tmpfiles` TTL.
+  Restoring is only valid for the same model/quantisation/KV flags: changing
+  those keeps the same model id, so invalidate `/var/lib/bc250/slot-cache` when
+  the card's llama-server flags change.
 - **Anything that must always be available cannot live here** — including
   embeddings called on every turn: a sleeping box yields an empty answer, not an
   error.

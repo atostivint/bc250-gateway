@@ -67,6 +67,7 @@ from proxy import (
     sse_error,
 )
 from scheduler import QueueTimeout, Scheduler, Ticket
+from slot_cache import SlotCacheManager
 from speech import (SpeechMixin, _bridge_realtime, _wait_for_speech, install_lfm3_realtime,
                     install_realtime)
 from telemetry import record_auth_reject
@@ -115,6 +116,7 @@ __all__ = [
     "PowerError",
     "QueueTimeout",
     "Scheduler",
+    "SlotCacheManager",
     "Ticket",
     "_admit_then_stream",
     "_bridge_realtime",
@@ -198,6 +200,9 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # affinity_max_skips and model_slots are read there, and a scheduler built
         # without them silently ignores the whole model-aware admission.
         self.sched = Scheduler.from_config(cfg)
+        # Auto slot-cache (opt-in, [slot_cache]) : save/restore des prefixes
+        # systeme + tools a travers les swaps llama-swap. Desactive par defaut.
+        self.slot_cache = SlotCacheManager(cfg)
         self._models_cache: dict[str, Any] | None = None
         self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()
@@ -294,6 +299,7 @@ async def _shutdown_app(app: FastAPI, gw: Gateway) -> None:
     if task:
         task.cancel()
     await flush_batch_store(app)
+    await gw.slot_cache.close()
     await gw.recycle_upstream_client("shutdown")
 
 # --------------------------------------------------------------------------- #

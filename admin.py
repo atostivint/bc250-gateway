@@ -66,6 +66,7 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
         "backend": cfg.backend_url,
         "speech_backend": cfg.speech_url or None,
         "queue": gw.sched.snapshot(),
+        "slot_cache": gw.slot_cache.snapshot(),
         "off_peak": off_peak,
         "off_peak_source": off_peak_source,
         "off_peak_override": gw.off_peak_override,
