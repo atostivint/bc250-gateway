@@ -298,6 +298,28 @@ class Config:
     slot_cache_evict_command: list[str] = field(default_factory=list)
     slot_cache_estimated_bytes_per_token: int = 65536
 
+    # Cascade routing (voir [cascade] et cascade.py, ticket #360). Opt-in :
+    # desactive par defaut. Un alias virtuel (cascade_alias) tente le pack
+    # rapide deja charge, valide la reponse, puis escalade silencieusement
+    # vers le modele lourd. Hors conditions, l'alias est reecrit vers le
+    # modele lourd avant l'admission.
+    cascade_enabled: bool = False
+    cascade_alias: str = "bc250-auto-fast"
+    cascade_fast_model: str = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL"
+    cascade_heavy_model: str = "Qwen3.6-35B-A3B-UD-IQ2_XXS"
+    cascade_max_prompt_tokens: int = 8000
+    cascade_complex_max_tokens: int = 2048
+    cascade_complex_code_lines: int = 12
+    cascade_fast_timeout_s: float = 30.0
+    cascade_heavy_timeout_s: float = 600.0
+    cascade_min_avg_logprob: float = -0.75
+    cascade_logprob_min_tokens: int = 3
+    cascade_json_hint: bool = True
+    cascade_request_logprobs: bool = True
+    cascade_require_hot: bool = True
+    cascade_hot_probe_timeout_s: float = 1.5
+    cascade_hot_check_ttl_s: float = 5.0
+
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
     reasoning_chat_template_disable: set[str] = field(default_factory=set)
@@ -472,6 +494,51 @@ class Config:
             1, int(sc.get("estimated_bytes_per_token", c.slot_cache_estimated_bytes_per_token)))
         if c.slot_cache_enabled and not c.slot_cache_path:
             LOG.warning("[slot_cache] enabled = true but slot_save_path is empty: disabled")
+
+        ca = raw.get("cascade", {})
+        if not isinstance(ca, dict):
+            LOG.warning("[cascade] must be a table: ignored")
+            ca = {}
+        c.cascade_enabled = bool(ca.get("enabled", c.cascade_enabled))
+        c.cascade_alias = str(ca.get("alias", c.cascade_alias) or "").strip() or c.cascade_alias
+        c.cascade_fast_model = str(ca.get("fast_model", c.cascade_fast_model) or "").strip()
+        c.cascade_heavy_model = str(ca.get("heavy_model", c.cascade_heavy_model) or "").strip()
+        c.cascade_max_prompt_tokens = max(
+            1, int(ca.get("max_prompt_tokens", c.cascade_max_prompt_tokens)))
+        c.cascade_complex_max_tokens = max(
+            1, int(ca.get("complex_max_tokens", c.cascade_complex_max_tokens)))
+        c.cascade_complex_code_lines = max(
+            1, int(ca.get("complex_code_lines", c.cascade_complex_code_lines)))
+        c.cascade_fast_timeout_s = max(
+            0.1, float(ca.get("fast_timeout_s", c.cascade_fast_timeout_s)))
+        c.cascade_heavy_timeout_s = max(
+            1.0, float(ca.get("heavy_timeout_s", c.cascade_heavy_timeout_s)))
+        try:
+            min_lp = float(ca.get("min_avg_logprob", c.cascade_min_avg_logprob))
+        except (TypeError, ValueError):
+            min_lp = c.cascade_min_avg_logprob
+        # Un seuil positif escaladerait presque tout ; 0 est la borne neutre.
+        c.cascade_min_avg_logprob = min(0.0, min_lp) if math.isfinite(min_lp) else -0.75
+        c.cascade_logprob_min_tokens = max(
+            1, int(ca.get("logprob_min_tokens", c.cascade_logprob_min_tokens)))
+        c.cascade_json_hint = bool(ca.get("json_hint", c.cascade_json_hint))
+        c.cascade_request_logprobs = bool(
+            ca.get("request_logprobs", c.cascade_request_logprobs))
+        c.cascade_require_hot = bool(ca.get("require_hot", c.cascade_require_hot))
+        c.cascade_hot_probe_timeout_s = max(
+            0.1, float(ca.get("hot_probe_timeout_s", c.cascade_hot_probe_timeout_s)))
+        c.cascade_hot_check_ttl_s = max(
+            0.0, float(ca.get("hot_check_ttl_s", c.cascade_hot_check_ttl_s)))
+        if c.cascade_enabled and not (c.cascade_fast_model and c.cascade_heavy_model):
+            LOG.warning("[cascade] enabled = true requires fast_model and heavy_model: disabled")
+            c.cascade_enabled = False
+        elif c.cascade_enabled and c.cascade_fast_model == c.cascade_heavy_model:
+            LOG.warning("[cascade] fast_model == heavy_model: disabled")
+            c.cascade_enabled = False
+        elif c.cascade_enabled and c.cascade_alias in {
+                c.cascade_fast_model, c.cascade_heavy_model}:
+            LOG.warning("[cascade] alias collides with a real model id: disabled")
+            c.cascade_enabled = False
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))

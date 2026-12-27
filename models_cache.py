@@ -93,6 +93,10 @@ def install_models(app: FastAPI, gw: Gateway,
     cfg = gw.cfg
 
     # -- OpenAI surface ----------------------------------------------------- #
+    def decorate(raw: Any) -> Any:
+        cascade = getattr(gw, "cascade", None)
+        return cascade.add_virtual_model(raw) if cascade is not None else raw
+
     @app.get("/v1/models")
     async def models(request: Request) -> Response:
         client = caller(request)
@@ -108,14 +112,20 @@ def install_models(app: FastAPI, gw: Gateway,
             try:
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)
                 if r.status_code == 200:
+                    raw: Any = None
                     with contextlib.suppress(Exception):
-                        await gw._store_models_cache(r.json())
+                        raw = r.json()
+                        await gw._store_models_cache(raw)
+                    decorated = decorate(raw) if raw is not None else None
+                    if decorated is not None and decorated is not raw:
+                        return JSONResponse(decorated, status_code=200)
                     return Response(r.content, status_code=200,
                                     media_type=r.headers.get("content-type", "application/json"))
             except Exception:
                 pass
         if gw._models_cache is not None:
-            return JSONResponse(gw._models_cache, headers={"x-bc250-state": gw.state})
+            return JSONResponse(decorate(gw._models_cache),
+                                headers={"x-bc250-state": gw.state})
         if client.priority == "low" and not cfg.low_can_wake:
             return JSONResponse(low_wake_refusal(), status_code=503)
         if request.headers.get("x-bc250-no-wake", "").strip().lower() in {"1", "true", "yes"}:
@@ -128,7 +138,11 @@ def install_models(app: FastAPI, gw: Gateway,
         if await gw.ensure_ready():
             try:
                 r = await gw._client.get(cfg.backend_url + "/v1/models", timeout=10.0)
-                await gw._store_models_cache(r.json())
+                raw = r.json()
+                await gw._store_models_cache(raw)
+                decorated = decorate(raw)
+                if decorated is not raw:
+                    return JSONResponse(decorated, status_code=200)
                 return Response(r.content, status_code=200,
                                 media_type=r.headers.get("content-type", "application/json"))
             except Exception as exc:

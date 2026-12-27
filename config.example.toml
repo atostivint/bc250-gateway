@@ -131,6 +131,31 @@ low_batch_interval_s = 0.0
 #                              # ["ssh", "-i", "/var/lib/bc250-gateway/keys/id_ed25519", "infra@10.0.0.10", "sudo -n rm -f --", "{path}"]
 # estimated_bytes_per_token = 65536  # taille estimée si la réponse save ne fournit pas n_written
 
+# Routage en cascade (experimental, ticket #360). DESACTIVE PAR DEFAUT (opt-in).
+# Un alias virtuel tente d'abord le pack rapide deja charge (Nemotron-E4B) avec
+# logprobs, valide la reponse (JSON/schema, tool-call, refus/incertitude,
+# avg_logprob, troncature) puis escalade silencieusement vers le modele lourd.
+# Hors conditions (pack non charge, prompt long, code complexe, streaming),
+# l'alias est reecrit vers le modele lourd avant admission. Fail-open partout.
+# Mesures, limites et details : docs/cascade-routing.md.
+# [cascade]
+# enabled = true
+# alias = "bc250-auto-fast"
+# fast_model = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL"
+# heavy_model = "Qwen3.6-35B-A3B-UD-IQ2_XXS"
+# max_prompt_tokens = 8000      # estimation chars/4 au-dela : direct lourd
+# complex_max_tokens = 2048     # max_tokens au-dela : code complexe -> lourd
+# complex_code_lines = 12       # lignes en bloc Markdown au-dela : lourd
+# fast_timeout_s = 30.0
+# heavy_timeout_s = 600.0
+# min_avg_logprob = -0.75       # seuil calibre sur 30 taches FR (min observe -0.46)
+# logprob_min_tokens = 3
+# json_hint = true              # un prompt demandant du JSON declenche le controle JSON
+# request_logprobs = true
+# require_hot = true            # n'essaie le rapide que s'il est deja charge
+# hot_probe_timeout_s = 1.5
+# hot_check_ttl_s = 5.0
+
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
 # ⚠️ Adresse IP : poser une réservation DHCP eero pour la carte, sinon un bail
