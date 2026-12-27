@@ -65,6 +65,11 @@ TOOLS = [
 ]
 
 
+def _sse(obj: Any) -> bytes:
+    """One SSE data line carrying a JSON object, exactly as llama-server sends it."""
+    return ("data: " + json.dumps(obj) + "\n\n").encode("utf-8")
+
+
 def make_payload(system: str | None = "You are Hermes, a helpful agent.\n" + "x" * 9000,
                  tools: Any = TOOLS, user: str = "hello",
                  model: str = MODEL_A, stream: bool = False) -> dict[str, Any]:
@@ -334,6 +339,39 @@ def test_stream_usage_tap_scans_split_sse_chunks() -> None:
     assert tap2.tokens() == 200
 
 
+def test_stream_usage_tap_ignores_generated_content_and_non_usage_json() -> None:
+    tap = StreamUsageTap()
+    # Generated text / tool arguments that merely spell the field are ignored.
+    tap.feed(_sse({"choices": [{"delta": {"content": 'if n: print("prompt_tokens": 99999)'}}]}))
+    tap.feed(_sse({"choices": [{"delta": {"tool_calls": [
+        {"function": {"arguments": '{"prompt_tokens": 77777}'}}]}}]}))
+    tap.feed(_sse({"choices": [{"delta": {"content": '{"usage":{"prompt_tokens": 123}}'}}]}))
+    tap.feed(_sse({"choices": [], "extra": {"prompt_tokens": 55555}}))
+    tap.feed(b"raw prompt_tokens: 44444 without data prefix\n\n")
+    tap.feed(_sse({"prompt_tokens": 33333}))            # not under usage/timings
+    tap.feed(_sse({"usage": "prompt_tokens 22222"}))    # usage is not an object
+    assert tap.tokens() is None
+    # A real usage object is taken, even alongside choices.
+    tap.feed(_sse({"choices": [{"delta": {"content": ""}}],
+                   "usage": {"prompt_tokens": 4321, "completion_tokens": 1}}))
+    assert tap.tokens() == 4321
+    # Later generated content cannot overwrite it.
+    tap.feed(_sse({"choices": [{"delta": {"content": '"prompt_tokens": 88888'}}]}))
+    assert tap.tokens() == 4321
+    # timings.prompt_n is accepted when usage is absent; usage wins otherwise.
+    tap3 = StreamUsageTap()
+    assert tap3.tokens() is None
+    tap3.feed(_sse({"timings": {"prompt_n": 777}}))
+    assert tap3.tokens() == 777
+    tap3.feed(_sse({"usage": {"prompt_tokens": 900}, "timings": {"prompt_n": 777}}))
+    assert tap3.tokens() == 900
+    # A single oversized line cannot grow the carry buffer without bound.
+    tap4 = StreamUsageTap()
+    tap4.feed(b"data: " + b"x" * (StreamUsageTap._MAX_CARRY * 2))
+    assert len(tap4._carry) <= StreamUsageTap._MAX_CARRY
+    assert tap4.tokens() is None
+
+
 # --------------------------------------------------------------------------- #
 # 3. threshold, auto-save, filename, non-blocking
 # --------------------------------------------------------------------------- #
@@ -441,6 +479,65 @@ def test_after_response_is_non_blocking_and_debounce_timer_saves(tmp_path: Path)
         assert len(http.post_calls) == 1
         await mgr.close()
         assert http.closed is True
+    asyncio.run(scenario())
+
+
+def test_aborted_or_failed_warm_turn_reschedules_pending_save_debounce(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        for finish in ("abort", "failed_response"):
+            cfg = remote_cfg(tmp_path / finish, slot_cache_idle_delay_s=0.05)
+            mgr, http, _ = make_mgr(cfg)
+            ctx_ok = await complete_turn(mgr, MODEL_A, prompt_tokens=3000, epoch=("w1", 1.0))
+            assert MODEL_A in mgr._pending
+            # Next warm request arrives before the debounce fires: ensure_ready
+            # cancels the pending timer while the turn is in flight.
+            ctx_next = mgr.prepare(MODEL_A, "v1/chat/completions", make_payload())
+            await mgr.ensure_ready(MODEL_A, ctx_next, epoch=("w1", 1.0))
+            assert MODEL_A not in mgr._timers
+            # That turn ends without a successful response.
+            if finish == "abort":
+                mgr.abort(MODEL_A, ctx_next)
+            else:
+                mgr.after_response(MODEL_A, ctx_next, prompt_tokens=None, ok=False)
+            assert MODEL_A in mgr._pending
+            assert MODEL_A in mgr._timers and not mgr._timers[MODEL_A].done()
+            for _ in range(100):
+                if mgr.stats["saves"] == 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert mgr.stats["saves"] == 1, finish
+            assert mgr.stats["save_failures"] == 0
+            assert MODEL_A not in mgr._pending
+            saves = [c for c in http.post_calls if c.params.get("action") == "save"]
+            assert len(saves) == 1
+            assert saves[0].json == {"filename": ctx_ok.prefix.filename}
+            await mgr.close()
+    asyncio.run(scenario())
+
+
+def test_debounce_skipped_while_in_flight_resumes_after_abort(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        cfg = remote_cfg(tmp_path, slot_cache_idle_delay_s=0.03)
+        mgr, http, _ = make_mgr(cfg)
+        ctx_ok = await complete_turn(mgr, MODEL_A, prompt_tokens=3000, epoch=("w1", 1.0))
+        mgr._cancel_timer(MODEL_A)                 # control the timer by hand
+        # Simulate a timer firing while a turn is still in flight: it must not
+        # save, and must leave the pending candidate for abort() to resume.
+        ghost = slot_cache.SlotContext(id=9999, prefix=ctx_ok.prefix)
+        mgr._inflight.setdefault(MODEL_A, set()).add(ghost.id)
+        mgr._schedule_timer(MODEL_A)
+        await asyncio.sleep(0.08)
+        assert mgr.stats["saves"] == 0
+        assert MODEL_A in mgr._pending
+        assert MODEL_A not in mgr._timers
+        mgr.abort(MODEL_A, ghost)
+        for _ in range(100):
+            if mgr.stats["saves"] == 1:
+                break
+            await asyncio.sleep(0.02)
+        assert mgr.stats["saves"] == 1
+        assert len([c for c in http.post_calls if c.params.get("action") == "save"]) == 1
+        await mgr.close()
     asyncio.run(scenario())
 
 
@@ -557,6 +654,40 @@ def test_idle_unload_marks_same_model_cold(tmp_path: Path) -> None:
         assert [c.method for c in new_calls] == ["GET", "POST"]
         assert new_calls[1].params == {"action": "restore"}
         assert ctx2.restored is True
+    asyncio.run(scenario())
+
+
+def test_idle_unload_ignored_while_same_model_stream_in_flight(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        cfg = remote_cfg(tmp_path, slot_cache_cold_after_idle_s=55.0)
+        mgr, http, clock = make_mgr(cfg)
+        await complete_turn(mgr, MODEL_A, prompt_tokens=3000, epoch=("w1", 1.0))
+        await mgr.flush_pending()
+        assert len(mgr._entries) == 1
+        # A long stream starts on the warm model and stays in flight.
+        ctx_long = mgr.prepare(MODEL_A, "v1/chat/completions", make_payload())
+        await mgr.ensure_ready(MODEL_A, ctx_long, epoch=("w1", 1.0))
+        assert mgr.in_flight(MODEL_A) == 1
+        calls_before = len(http.calls)
+        clock.advance(120)                       # far beyond cold_after_idle_s
+        # Concurrent request for the SAME model: must be treated as warm.
+        ctx_concurrent = mgr.prepare(MODEL_A, "v1/chat/completions", make_payload())
+        await mgr.ensure_ready(MODEL_A, ctx_concurrent, epoch=("w1", 1.0))
+        assert http.calls[calls_before:] == []   # no warmup GET, no restore POST
+        assert ctx_concurrent.restored is False
+        assert mgr.stats["restores"] == 0
+        assert mgr._warm_at == clock.now()       # warm activity refreshed the clock
+        mgr.abort(MODEL_A, ctx_concurrent)
+        mgr.after_response(MODEL_A, ctx_long, prompt_tokens=3000, ok=True)
+        mgr.abort(MODEL_A, ctx_long)
+        # Once nothing is in flight, the idle heuristic applies again.
+        clock.advance(120)
+        ctx_after = mgr.prepare(MODEL_A, "v1/chat/completions", make_payload())
+        await mgr.ensure_ready(MODEL_A, ctx_after, epoch=("w1", 1.0))
+        new_calls = http.calls[calls_before:]
+        assert [c.method for c in new_calls] == ["GET", "POST"]
+        assert new_calls[1].params == {"action": "restore"}
+        assert ctx_after.restored is True
     asyncio.run(scenario())
 
 
@@ -716,6 +847,53 @@ def test_save_failure_status_error_and_timeout_never_raise(tmp_path: Path) -> No
 
 async def _respond(status: int, payload: Any) -> httpx.Response:
     return httpx.Response(status, json=payload)
+
+
+def test_200_without_or_with_zero_counters_is_a_failure(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        # Save: 200 empty / missing n_saved / n_saved = 0 -> failure, no phantom entry.
+        for label, payload in [("empty", {}),
+                               ("no_counter", {"id_slot": 0, "filename": "x"}),
+                               ("zero", {"n_saved": 0, "n_written": 4096})]:
+            cfg = remote_cfg(tmp_path / f"save-{label}")
+            http = FakeSlotHTTP()
+            http.post_handler = lambda url, params, body, p=payload: _respond(200, p)
+            mgr, _, _ = make_mgr(cfg, http=http)
+            await complete_turn(mgr, MODEL_A)
+            await mgr.flush_pending()
+            assert mgr.stats["saves"] == 0, label
+            assert mgr.stats["save_failures"] == 1, label
+            assert mgr._entries == {}, label
+            assert mgr.last_save is None, label
+
+        # A save reply with n_saved but no n_written is still a success; the size is estimated.
+        cfg = remote_cfg(tmp_path / "save-est")
+        http = FakeSlotHTTP()
+        http.post_handler = lambda url, params, body: _respond(200, {"id_slot": 0, "n_saved": 3000})
+        mgr, _, _ = make_mgr(cfg, http=http)
+        await complete_turn(mgr, MODEL_A, prompt_tokens=3000)
+        await mgr.flush_pending()
+        assert mgr.stats["saves"] == 1 and mgr.stats["save_failures"] == 0
+        entry = next(iter(mgr._entries.values()))
+        assert entry.size_bytes == 3000 * cfg.slot_cache_estimated_bytes_per_token
+
+        # Restore: 200 empty / zero n_restored -> failure counter, not warm, entry dropped.
+        for label, payload in [("empty", {}), ("zero", {"n_restored": 0, "n_read": 10})]:
+            cfg = remote_cfg(tmp_path / f"restore-{label}")
+            http = FakeSlotHTTP()
+            mgr, _, _ = make_mgr(cfg, http=http)
+            await complete_turn(mgr, MODEL_A, prompt_tokens=3000, epoch=("w1", 1.0))
+            await mgr.flush_pending()
+            assert len(mgr._entries) == 1
+            http.post_handler = lambda url, params, body, p=payload: _respond(200, p)
+            ctx = mgr.prepare(MODEL_A, "v1/chat/completions", make_payload())
+            await mgr.ensure_ready(MODEL_A, ctx, epoch=("w2", 2.0))
+            assert ctx.restored is False, label
+            assert mgr.stats["restores"] == 0, label
+            assert mgr.stats["restore_failures"] == 1, label
+            assert mgr._entries == {}, label       # dropped: not retried forever
+            assert mgr.last_restore is None, label
+    asyncio.run(scenario())
 
 
 def test_restore_failure_and_timeout_never_raise(tmp_path: Path) -> None:

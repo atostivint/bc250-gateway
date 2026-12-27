@@ -179,31 +179,61 @@ def parse_prompt_tokens(body: bytes | str | None) -> int | None:
 
 
 class StreamUsageTap:
-    """Bounded scanner for `"prompt_tokens": N` inside an SSE chat stream.
+    """Bounded scanner for real usage counters inside an SSE chat stream.
 
-    Bytes pass through untouched; only a small carry buffer is kept so a JSON
-    field split across two chunks is still found. Bounded memory: the carry
-    is the tail of the current line only.
+    Only complete `data:` lines whose JSON root carries a `usage` or
+    `timings` object are trusted (`usage.prompt_tokens` first, then
+    `timings.prompt_n`). Generated content, tool-call arguments or any other
+    field that happens to spell `"prompt_tokens"` inside `choices[].delta` is
+    never matched. Bytes pass through untouched; a bounded carry buffer keeps
+    the tail of an incomplete line so a field split across two chunks is
+    parsed once its line completes.
     """
 
-    _RE = re.compile(r'"prompt_tokens"\s*:\s*(\d+)')
+    _MAX_CARRY = 65536
 
     def __init__(self) -> None:
         self._carry = ""
         self.prompt_tokens: int | None = None
+
+    def _handle_line(self, line: str) -> None:
+        line = line.rstrip("\r").strip()
+        if not line.startswith("data:"):
+            return
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]" or not payload.startswith("{"):
+            return
+        try:
+            data = json.loads(payload)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            value = usage.get("prompt_tokens")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                self.prompt_tokens = int(value)
+                return
+        timings = data.get("timings")
+        if isinstance(timings, dict):
+            value = timings.get("prompt_n")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                self.prompt_tokens = int(value)
 
     def feed(self, chunk: bytes | str) -> None:
         if not chunk:
             return
         text = chunk.decode("utf-8", errors="ignore") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
         window = self._carry + text
-        for match in self._RE.finditer(window):
-            value = int(match.group(1))
-            if value > 0:
-                self.prompt_tokens = value
-        # Keep only the tail of the last line: enough to complete a split field.
-        tail = window.rsplit("\n", 1)[-1]
-        self._carry = tail[-256:]
+        parts = window.split("\n")
+        self._carry = parts.pop()
+        if len(self._carry) > self._MAX_CARRY:
+            # A single line this long cannot be a usage chunk; keep only the
+            # tail so memory stays bounded.
+            self._carry = self._carry[-self._MAX_CARRY:]
+        for line in parts:
+            self._handle_line(line)
 
     def tokens(self) -> int | None:
         return self.prompt_tokens
@@ -469,13 +499,17 @@ class SlotCacheManager:
         return SlotContext(id=self._ids, prefix=prefix,
                            estimated_prompt_tokens=prefix.estimated_prompt_tokens)
 
-    def _is_cold(self, model: str, epoch: Any) -> tuple[bool, str]:
+    def _is_cold(self, model: str, epoch: Any, busy: bool = False) -> tuple[bool, str]:
         if self._warm_model != model:
             return True, "model_change" if self._warm_model else "cold_start"
         if epoch is not None and epoch != self._warm_epoch:
             return True, "backend_epoch"
         idle_limit = float(getattr(self.cfg, "slot_cache_cold_after_idle_s", 0.0) or 0.0)
-        if idle_limit > 0 and self._warm_at > 0 and (self._mono() - self._warm_at) > idle_limit:
+        # A long stream keeps the slot busy: its age since the last completion
+        # says nothing about llama-swap unloading it, so the idle heuristic is
+        # ignored while at least one request for this model is already in
+        # flight (before counting the request being admitted).
+        if not busy and idle_limit > 0 and self._warm_at > 0 and (self._mono() - self._warm_at) > idle_limit:
             return True, "idle_unload"
         return False, ""
 
@@ -489,12 +523,15 @@ class SlotCacheManager:
         if not self.enabled or ctx is None or not model:
             return
         ctx.epoch = epoch
+        busy = self.in_flight(model) > 0
         self._inflight.setdefault(model, set()).add(ctx.id)
         try:
-            cold, reason = self._is_cold(model, epoch)
+            cold, reason = self._is_cold(model, epoch, busy=busy)
             if not cold:
-                # Activity resumed on the warm model: the save debounce restarts
-                # from the end of this new turn.
+                # Activity on the warm model: the model is demonstrably still in
+                # use, so the idle-unload clock restarts now, and the save
+                # debounce restarts from the end of this new turn.
+                self._warm_at = self._mono()
                 self._cancel_timer(model)
                 return
             # A save pending for the model about to be swapped out must run while
@@ -540,8 +577,7 @@ class SlotCacheManager:
                              res.n_restored, reason, res.elapsed_s)
                 else:
                     self.stats["restore_failures"] += 1
-                    if res.status in {400, 404, 409, 410, 422} or (
-                            res.status == 200 and res.n_restored is not None):
+                    if res.status in {400, 404, 409, 410, 422} or res.status == 200:
                         self._drop_entry(filename)
                     LOG.info("slot cache restore failed (fail-open) model=%s file=%s "
                              "reason=%s status=%s error=%s",
@@ -564,11 +600,15 @@ class SlotCacheManager:
                 return
             self._inflight.get(model, set()).discard(ctx.id)
             if not ok:
+                # A failed turn must not leave an older successful turn's
+                # candidate without its debounce timer.
+                self._resume_pending_timer(model)
                 return
             tokens = prompt_tokens if (isinstance(prompt_tokens, int) and prompt_tokens > 0) \
                 else ctx.estimated_prompt_tokens
             if tokens < int(getattr(self.cfg, "slot_cache_min_prompt_tokens", 2000)):
                 self.stats["skipped_small"] += 1
+                self._resume_pending_timer(model)
                 return
             prefix = ctx.prefix
             self._warm_model = model
@@ -576,6 +616,7 @@ class SlotCacheManager:
             self._warm_at = self._mono()
             if self._has_file(prefix.filename):
                 self.stats["skipped_cached"] += 1
+                self._resume_pending_timer(model)
                 return
             bytes_per_token = max(1, int(getattr(self.cfg, "slot_cache_estimated_bytes_per_token", 65536)))
             bytes_estimate = int(max(1, tokens) * bytes_per_token)
@@ -598,8 +639,22 @@ class SlotCacheManager:
             return
         try:
             self._inflight.get(model, set()).discard(ctx.id)
+            # An aborted warm turn cancels the debounce timer in ensure_ready():
+            # if an older candidate is pending for this still-warm model, it must
+            # get its timer back now that nothing is in flight.
+            self._resume_pending_timer(model)
         except Exception as exc:  # noqa: BLE001 - fail-open by contract
             LOG.debug("slot cache abort ignored: %s", exc)
+
+    def _resume_pending_timer(self, model: str) -> None:
+        """Restart the debounce for a pending candidate once the model is idle."""
+        if model not in self._pending:
+            return
+        if self._warm_model != model:
+            return
+        if self.in_flight(model) > 0:
+            return
+        self._schedule_timer(model)
 
     def in_flight(self, model: str) -> int:
         return len(self._inflight.get(model, ()))
@@ -835,18 +890,26 @@ class SlotCacheManager:
             data = {}
         if not isinstance(data, dict):
             data = {}
-        ok = status == 200 and not data.get("error")
         n_saved = _as_int(data.get("n_saved"))
         n_written = _as_int(data.get("n_written"))
         n_restored = _as_int(data.get("n_restored"))
-        if action == "save" and n_saved is not None and n_saved <= 0:
+        ok = status == 200 and not data.get("error")
+        # A 200 without the action's counter is not a success: an empty body
+        # must never index a phantom file or mark a model warm.
+        if action == "save" and (n_saved is None or n_saved <= 0):
             ok = False
-        if action == "restore" and n_restored is not None and n_restored <= 0:
+        if action == "restore" and (n_restored is None or n_restored <= 0):
             ok = False
+        error = str(data.get("error") or data.get("message") or "")
+        if not ok and not error:
+            if action == "save":
+                error = f"save reply has no positive n_saved (status {status})"
+            elif action == "restore":
+                error = f"restore reply has no positive n_restored (status {status})"
+            elif status != 200:
+                error = f"unexpected status {status}"
         return SlotResult(ok=ok, status=status, n_saved=n_saved, n_written=n_written,
-                          n_restored=n_restored,
-                          error=str(data.get("error") or data.get("message") or "")
-                          if not ok else "",
+                          n_restored=n_restored, error="" if ok else error,
                           elapsed_s=round(self._mono() - t0, 3))
 
     # -- inventory helpers ---------------------------------------------------- #

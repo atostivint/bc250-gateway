@@ -1,7 +1,9 @@
 # Auto slot-cache manager (ticket #358)
 
 `slot_cache.py` makes the gateway drive llama-server's slot save/restore
-endpoints across llama-swap swaps. llama-server is started with
+endpoints across llama-swap swaps. (Review follow-up: strict `n_saved` /
+`n_restored` replies, SSE usage parsed per JSON line, in-flight guard on the
+idle heuristic, debounce resumed after an aborted warm turn.) llama-server is started with
 `--slot-save-path /var/lib/bc250/slot-cache` (ticket #284), but it never calls
 `/slots/<id>?action=save|restore` on its own: the directory stays empty and
 every swap pays the full prefill again. Prior measurement on the card (Chantier
@@ -77,7 +79,10 @@ _save_candidate(model, pending)                # background or flush
 2. the backend epoch `(gateway.wakes, gateway.ready_since)` changed since it was
    marked warm (`backend_epoch`: node woke from sleep or gateway restarted);
 3. more than `cold_after_idle_s` (default 55 s) passed since it was marked warm
-   (`idle_unload`: llama-swap's `unloadTimeout` unloaded an idle model).
+   (`idle_unload`: llama-swap's `unloadTimeout` unloaded an idle model). This
+   heuristic is ignored while at least one request/stream for that model is
+   already in flight, and any warm activity refreshes the timestamp, so a long
+   (>55 s) stream never makes a concurrent same-model request look cold.
 
 **Streaming.** `_stream_upstream` accepts an optional `slot` context (default
 `None` so all existing callers/tests are unchanged). When present, the restore /
@@ -105,7 +110,10 @@ restoring/relaying B (bounded by `flush_timeout_s`, default 10 s), so the KV is
 captured while llama-swap still has A loaded. Otherwise the background debounce
 timer saves after `idle_delay_s` (default 15 s) of inactivity on the warm model;
 new activity on the same model resets the timer, since the completion will
-reschedule it.
+reschedule it. If that next warm turn aborts or fails without a `2xx`,
+`abort()` / `after_response(ok=False)` reschedule the pending candidate's
+debounce as soon as nothing is in flight for the model, so an older successful
+turn is never left waiting for the next swap or shutdown.
 
 ## Configuration
 
@@ -175,6 +183,15 @@ Config parsing was verified by `tests/test_slot_cache.py`: defaults disabled,
 - Only `2xx` responses schedule saves; non-2xx, transport errors and closed
   streams call `abort()`. A save candidate is never persisted as a file name
   outside `gw-*.bin`.
+- A `200` save reply without a positive `n_saved`, or a `200` restore reply
+  without a positive `n_restored`, is a **failure** (`save_failures` /
+  `restore_failures`, never a phantom index entry, never marked warm; a failed
+  restore drops the entry). `n_written` stays optional (size falls back to the
+  per-token estimate).
+- `StreamUsageTap` only trusts complete SSE `data:` lines whose JSON root
+  carries a `usage` or `timings` object (`usage.prompt_tokens` first, then
+  `timings.prompt_n`); generated content or tool arguments that spell
+  `"prompt_tokens"` inside `choices[].delta` are ignored.
 
 ## Observability
 
