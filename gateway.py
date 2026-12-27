@@ -38,6 +38,7 @@ from admin import install_admin, status_payload
 from auth import auth_required, known_clients, low_wake_refusal, resolve_client
 from batch_api import BatchManager
 from batch_api import install as install_batch_api
+from cascade import CascadeManager
 from config import (
     ANONYMOUS_CLIENT,
     LEGACY_CLIENT,
@@ -203,6 +204,9 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # Auto slot-cache (opt-in, [slot_cache]) : save/restore des prefixes
         # systeme + tools a travers les swaps llama-swap. Desactive par defaut.
         self.slot_cache = SlotCacheManager(cfg)
+        # Routage en cascade (opt-in, [cascade]) : alias virtuel -> pack rapide
+        # deja charge -> escalade deterministe vers le modele lourd.
+        self.cascade = CascadeManager(cfg)
         self._models_cache: dict[str, Any] | None = None
         self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()

@@ -422,9 +422,15 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 trace.finish(503)
                 return deferred_response(retry_s, "maintenance", gw.state)
 
+        cascade_mgr = getattr(gw, "cascade", None)
+        cascade_chat = path.lstrip("/").lower() == "v1/chat/completions"
+        cascade_hit = bool(cascade_mgr is not None and cascade_chat
+                           and cascade_mgr.is_alias(req_model))
+
         if (
             is_v1
             and req_model
+            and not cascade_hit
             and not gw.model_known(req_model)
         ):
             gw.unknown_model_rejects += 1
@@ -474,12 +480,61 @@ def install_proxy(app: FastAPI, gw: Gateway,
         if apply_reasoning_defaults(gw.cfg, path, payload):
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
+        # Cascade routing (opt-in, fail-open): only the virtual alias on
+        # /v1/chat/completions takes part. A "cascade" plan keeps a custom
+        # two-level exchange below; a "direct_heavy" plan rewrites the body
+        # model to the heavy model BEFORE admission so queue, wake, slot-cache
+        # and relay stay on the normal path. Any router failure falls back to
+        # that same heavy rewrite.
+        cascade_plan = None
+        cascade_direct_reason: str | None = None
+        if cascade_hit and cascade_mgr is not None:
+            try:
+                fast_hot = False
+                if cascade_mgr.needs_hot(payload, stream=want_stream):
+                    try:
+                        fast_hot = await cascade_mgr.fast_is_hot(gw)
+                    except Exception as exc:  # noqa: BLE001 - fail-open
+                        LOG.debug("cascade hot probe ignored: %s", exc)
+                        fast_hot = False
+                plan = cascade_mgr.plan(payload, stream=want_stream, fast_hot=fast_hot)
+                if plan.cascade:
+                    cascade_plan = plan
+                    req_model = plan.fast_model
+                else:
+                    cascade_direct_reason = plan.reason
+                    if isinstance(payload, dict):
+                        payload["model"] = plan.heavy_model
+                        # [reasoning_defaults] indexed on heavy_model were not
+                        # matched while the payload still named the alias.
+                        apply_reasoning_defaults(gw.cfg, path, payload)
+                        body = json.dumps(payload, ensure_ascii=False,
+                                          separators=(",", ":")).encode()
+                    req_model = plan.heavy_model
+            except Exception as exc:  # noqa: BLE001 - fail-open: plain heavy path
+                LOG.warning("cascade planning failed, heavy fallback: %s", exc)
+                cascade_plan = None
+                cascade_direct_reason = "fail_open"
+                try:
+                    cascade_mgr.record_fail_open()
+                    heavy = cascade_mgr.heavy_model
+                except Exception:  # noqa: BLE001
+                    heavy = ""
+                if isinstance(payload, dict) and heavy:
+                    payload["model"] = heavy
+                    apply_reasoning_defaults(gw.cfg, path, payload)
+                    body = json.dumps(payload, ensure_ascii=False,
+                                      separators=(",", ":")).encode()
+                    req_model = heavy
+
         # Auto slot-cache (opt-in, fail-open): the context is only a
         # fingerprint + counters, no I/O happens here. None for every path,
-        # endpoint or config that does not take part.
+        # endpoint or config that does not take part. A cascade plan skips it:
+        # the served model is only known after validation, and a slot saved
+        # under the alias would be unusable upstream.
         slot_mgr = getattr(gw, "slot_cache", None)
         slot = None
-        if slot_mgr is not None:
+        if slot_mgr is not None and cascade_plan is None:
             try:
                 slot = slot_mgr.prepare(req_model, path, payload)
             except Exception as exc:  # noqa: BLE001 - fail-open by contract
@@ -506,6 +561,8 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 handed_to_stream = True
                 served: dict[str, bool] = {"real": False}
                 stream_headers = {"cache-control": "no-cache"}
+                if cascade_direct_reason:
+                    stream_headers["x-bc250-cascade"] = f"direct:{cascade_direct_reason}"
                 if gw.state != "ready":
                     stream_headers["x-bc250-state"] = gw.state
                 else:
@@ -573,15 +630,23 @@ def install_proxy(app: FastAPI, gw: Gateway,
                             await slot_mgr.ensure_ready(req_model, slot, epoch=epoch)
                         except Exception as exc:  # noqa: BLE001 - fail-open by contract
                             LOG.debug("slot cache ensure_ready ignored: %s", exc)
+                    cascade_outcome = None
                     try:
-                        r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
-                                                     timeout=httpx.Timeout(600.0, connect=10.0))
+                        if cascade_plan is not None and cascade_mgr is not None:
+                            cascade_outcome = await cascade_mgr.execute(
+                                gw, cascade_plan, request.method, url, fwd_headers, payload)
+                            r = cascade_outcome.response
+                        else:
+                            r = await gw._client.request(request.method, url, headers=fwd_headers, content=body,
+                                                         timeout=httpx.Timeout(600.0, connect=10.0))
                     except httpx.RequestError as exc:
                         record_backend_error(where="proxy")
                         await gw.note_backend_error(exc, "proxy")
                         trace.finish(502)
                         return JSONResponse({"error": {"message": f"backend error: {exc}"}}, status_code=502)
                     status = r.status_code
+                    if cascade_outcome is not None:
+                        req_model = cascade_outcome.served_model
                     if slot_pending:
                         slot_pending = False
                         try:
@@ -594,6 +659,10 @@ def install_proxy(app: FastAPI, gw: Gateway,
                         except Exception as exc:  # noqa: BLE001 - fail-open by contract
                             LOG.debug("slot cache after_response ignored: %s", exc)
                     out_headers = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
+                    if cascade_outcome is not None:
+                        out_headers["x-bc250-cascade"] = cascade_outcome.header
+                    elif cascade_direct_reason:
+                        out_headers["x-bc250-cascade"] = f"direct:{cascade_direct_reason}"
                     if req_model and r.status_code < 400:
                         # A served request means the backend now holds that model in
                         # VRAM: the queue can aim its next admission at it instead of

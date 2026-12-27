@@ -100,6 +100,30 @@ def _render_metrics(gw: Any) -> str:
             f'bc250_gateway_queue_in_flight{{priority="high"}} {snap["running_high"]}',
             f'bc250_gateway_queue_in_flight{{priority="low"}} {snap["running_low"]}',
         ])
+    # Cascade routing (opt-in): virtual alias outcomes and escalation reasons.
+    cascade = getattr(gw, "cascade", None)
+    if cascade is not None:
+        snap = cascade.snapshot()
+        st = snap["stats"]
+        lines.extend([
+            "# HELP bc250_gateway_cascade_enabled Whether cascade routing is enabled.",
+            "# TYPE bc250_gateway_cascade_enabled gauge",
+            f"bc250_gateway_cascade_enabled {1 if snap['enabled'] else 0}",
+            "# HELP bc250_gateway_cascade_requests_total Virtual alias requests resolved, by outcome.",
+            "# TYPE bc250_gateway_cascade_requests_total counter",
+            f'bc250_gateway_cascade_requests_total{{outcome="fast_ok"}} {st["fast_ok"]}',
+            f'bc250_gateway_cascade_requests_total{{outcome="escalated"}} {st["escalated"]}',
+            f'bc250_gateway_cascade_requests_total{{outcome="direct_heavy"}} {st["direct_heavy"]}',
+            "# HELP bc250_gateway_cascade_escalations_total Fast-level escalations, by reason.",
+            "# TYPE bc250_gateway_cascade_escalations_total counter",
+        ])
+        reasons = st["escalated_by_reason"]
+        if not reasons:
+            lines.append('bc250_gateway_cascade_escalations_total{reason="none"} 0')
+        else:
+            for reason in sorted(reasons):
+                lines.append(
+                    f'bc250_gateway_cascade_escalations_total{{reason="{reason}"}} {reasons[reason]}')
     # Bottleneck series (ttft, upstream duration, queue wait/timeouts, wake
     # duration, model switches, per-model requests, backend errors, batch_*).
     lines.extend(telemetry.render_lines())

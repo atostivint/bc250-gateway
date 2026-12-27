@@ -51,6 +51,16 @@ queue), `batch_api.py` (OpenAI batch endpoints) and `metrics.py` (Prometheus).
   `?action=restore` after a llama-swap reload, before the next completion is
   relayed. Bounded, LRU-capped and fail-open: a slot-cache error never fails or
   parks a request. Disabled unless `enabled = true` and `slot_save_path` is set.
+- **Cascade routing (opt-in, experimental, `[cascade]`)**: a virtual alias
+  (`bc250-auto-fast`) first tries the already-loaded fast pack (Nemotron-E4B,
+  hot TTFT ~0.1 s) with `logprobs`, validates the reply deterministically (JSON
+  / JSON schema, tool-call structure, refusal / uncertainty, `avg_logprob`,
+  truncation) and silently escalates the original request to Qwen3.6-35B-A3B
+  when a check fails. Outside the conditions (pack not hot, long prompt,
+  complex code, streaming, feature disabled) the alias is rewritten to the
+  heavy model before admission (or refused as unknown when disabled).
+  Fail-open everywhere. Disabled by default. See
+  [`docs/cascade-routing.md`](docs/cascade-routing.md).
 - **Three-stage sleep**: graceful shutdown command → wait until the host stops
   answering `/health` → wait `plug_off_grace` seconds (90 by default) → *then*
   the power-off command. Cutting the 12 V on a live OS is a cold yank on its
@@ -341,6 +351,55 @@ max_bytes = 1500000000
 Full design, configuration reference, quotas and the real-card TTFT measurement
 protocol/limits live in [`docs/slot-cache.md`](docs/slot-cache.md).
 
+### Cascade routing (opt-in, experimental)
+
+When the permanent Nemotron-E4B pack is already loaded, most small tasks
+do not need a 20-60 s llama-swap to Qwen3.6. Enable it with:
+
+```toml
+[cascade]
+enabled = true
+alias = "bc250-auto-fast"
+fast_model = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL"
+heavy_model = "Qwen3.6-35B-A3B-UD-IQ2_XXS"
+min_avg_logprob = -0.75
+```
+
+- **Conditions.** The alias is accepted on `POST /v1/chat/completions` only.
+  If `stream: true`, the prompt estimate exceeds `max_prompt_tokens` (8000),
+  the request looks like complex code (large code fence or `max_tokens` > 2048),
+  or the fast pack is not hot (`sched.loaded_model` or a cached llama-swap
+  `/running` probe when the scheduler is still unknown), the request is
+  rewritten to `heavy_model` **before** admission, wake and slot-cache.
+  Disabled, the alias is simply an unknown model (404), as before.
+- **Attempt and validation.** When hot and eligible, the fast model is called
+  with `logprobs: true` forced even if the client sent `false`/`null`; the reply
+  is rejected (and the original request replayed against the heavy model) on
+  invalid JSON against `response_format` (raw JSON required there; the softer
+  prompt JSON hint tolerates one fence) / JSON schema (`enum`/`const` are
+  JSON-type strict, `NaN`/`Infinity` rejected), a tool call required by
+  `tool_choice` (`required` or a named function) that is missing
+  (`missing_tool_call`) or names the wrong tool, any malformed tool call,
+  refusal or uncertainty wording, `avg_logprob` below `min_avg_logprob` (when at
+  least 3 tokens carry logprobs), truncation or empty content. Every choice of
+  `choices` is validated, including `n > 1`. `[reasoning_defaults]` of the fast
+  or heavy model are applied per level on the payload actually sent. Fast HTTP
+  errors, timeouts and transport errors escalate too; any router/parser
+  exception falls back to the plain heavy path (fail-open). If the heavy call
+  fails, the usual 502 applies.
+- **Streaming** is not cascaded: `stream: true` on the alias goes straight to
+  the heavy model (`x-bc250-cascade: direct:stream`). The auto slot-cache is
+  skipped for a cascade plan (the served model is unknown before validation).
+- **Observability.** Response header `x-bc250-cascade` (`fast`,
+  `escalated:<reason>`, `direct:<reason>`), `/admin/status` block `cascade` and
+  Prometheus series `bc250_gateway_cascade_*`. Enabled, the alias is appended
+  to `/v1/models` (`virtual: true`) without being persisted in the disk cache.
+- **Measured on the card** (2026-12-27, 30 FR tasks): 30/30 accepted at level 1
+  (100 %, rubric 30/30, `avg_logprob` min -0.46 at threshold -0.75); alias
+  subset 12/12 served fast, rubric parity 12/12 vs Qwen3.6 direct, one 23.6 s
+  heavy swap avoided for the burst. Full protocol, continuous-batching bench
+  (`-np 2/4/6`) and limits: [`docs/cascade-routing.md`](docs/cascade-routing.md).
+
 ## Endpoints
 
 | Path | Purpose |
@@ -393,6 +452,16 @@ A private image needs a `docker-registry` pull secret in the namespace.
   Restoring is only valid for the same model/quantisation/KV flags: changing
   those keeps the same model id, so invalidate `/var/lib/bc250/slot-cache` when
   the card's llama-server flags change.
+- **Cascade routing is experimental and measured on a small corpus.**
+  The deterministic escalation rules and fail-open path are unit/integration
+  tested (37 tests), but the real-card 30-task run accepted every response at
+  level 1: no real escalation cost was timed end to end, and the heavy-swap
+  saving per accepted request is extrapolated from the measured one-burst swap.
+  Quality parity was checked with deterministic rubrics on 12 tasks, not human
+  grading. Continuous batching (`-np 2/4/6`) only brought ~+8 % aggregate
+  throughput on the compute-bound E4B while hitting the edge temperature
+  threshold (up to 91 °C vs 88 °C target): see `docs/cascade-routing.md` for
+  measured vs estimated and for the thermal limits.
 - **Anything that must always be available cannot live here** — including
   embeddings called on every turn: a sleeping box yields an empty answer, not an
   error.
