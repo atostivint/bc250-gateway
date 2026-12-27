@@ -137,7 +137,8 @@ class BatchAdapterMixin:
         try:
             # Borne interne configurable ([batch] adapter_timeout_s, 1800 s par
             # defaut). 300 s etait faux : un lot peut attendre la fenetre hors
-            # pointe jusqu'a BATCH_WINDOW_S sous _run_lock. La borne reste finie
+            # pointe jusqu'a BATCH_WINDOW_S (borne par modele du worker). La borne
+            # reste finie
             # et rend un 502 diagnostique au lieu de bloquer le client ; la
             # requete cliente garde sa propre borne, plus large
             # ([batch] adapter_result_timeout_s, voir chat_via_batch).

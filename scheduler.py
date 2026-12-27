@@ -125,6 +125,7 @@ class Scheduler:
     def __init__(self, slot_limit: int, low_slots: int, park_timeout: float, *,
                  model_affinity: bool = True, affinity_max_skips: int = 3,
                  model_slots: dict[str, int] | None = None,
+                 co_resident_groups: list[list[str]] | None = None,
                  clock: Callable[[], float] | None = None) -> None:
         self.slot_limit = max(0, slot_limit)
         self.low_slots = max(1, low_slots)
@@ -136,6 +137,26 @@ class Scheduler:
             str(model): max(1, int(places))
             for model, places in (model_slots or {}).items()
         }
+        # Groupes de modeles co-residents (opt-in) : deux modeles du meme groupe
+        # peuvent tenir des places en meme temps sans drain ni swap ; un modele
+        # hors groupe doit attendre que TOUT le groupe en vol se vide.
+        self.co_resident_groups: list[list[str]] = []
+        self._group_of: dict[str, int] = {}
+        for raw_group in co_resident_groups or ():
+            if isinstance(raw_group, str):
+                continue
+            members: list[str] = []
+            for raw_model in raw_group:
+                name = str(raw_model).strip()
+                if not name or name in self._group_of or name in members:
+                    continue
+                members.append(name)
+            if len(members) < 2:
+                continue
+            index = len(self.co_resident_groups)
+            self.co_resident_groups.append(members)
+            for name in members:
+                self._group_of[name] = index
         self.waiting: dict[str, _WaitQueue] = {p: _WaitQueue() for p in PRIORITIES}
         self.running: dict[str, int] = {"high": 0, "low": 0}
         self._lock = asyncio.Lock()
@@ -165,6 +186,7 @@ class Scheduler:
             model_affinity=getattr(cfg, "model_affinity", True),
             affinity_max_skips=getattr(cfg, "affinity_max_skips", 3),
             model_slots=getattr(cfg, "model_slots", None),
+            co_resident_groups=getattr(cfg, "co_resident_groups", None),
         )
 
     def now(self) -> float:
@@ -189,13 +211,34 @@ class Scheduler:
 
     @property
     def per_model_slots(self) -> bool:
-        """True when at least one model was granted more than one place.
+        """True when admission is per-model (opt-in via model_slots/groups).
 
-        Opt-in: until the operator declares a model in `[queue] model_slots`,
-        admission stays exactly what it was — a global slot count — and nothing
-        is ever run in parallel per model.
+        Opt-in: until the operator declares a model in `[queue] model_slots`
+        or a group in `[queue] co_resident_groups`, admission stays exactly
+        what it was — a global slot count — and nothing is ever run in parallel
+        per model.
         """
-        return bool(self.model_slots) and self.slot_limit > 0
+        return (bool(self.model_slots) or bool(self.co_resident_groups)) and self.slot_limit > 0
+
+    def _group_members(self, model: str) -> tuple[str, ...]:
+        """Models sharing VRAM with `model`, `model` included."""
+        index = self._group_of.get(model)
+        if index is None:
+            return (model,)
+        return tuple(self.co_resident_groups[index])
+
+    def _residency(self, model: str | None) -> tuple[str, object]:
+        """Identity of the VRAM residency a model lives in.
+
+        Models declared in the same `co_resident_groups` entry share one
+        residency; every other model (and `None`) is alone.
+        """
+        if model is not None and model in self._group_of:
+            return ("group", self._group_of[model])
+        return ("model", model)
+
+    def _same_residency(self, first: str | None, second: str | None) -> bool:
+        return self._residency(first) == self._residency(second)
 
     def model_cap(self, model: str | None) -> int:
         """How many slots `model` may hold at once, in per-model mode.
@@ -317,15 +360,18 @@ class Scheduler:
         """May this ticket take a slot without a per-model cap or a drain block?
 
         Inert outside per-model mode, where admission stays a global count. In
-        per-model mode a ticket only enters while no *other* model holds a slot
-        (the slots of the previous model have to drain first: llama-swap keeps
-        one model in VRAM), and while its own model stays below its cap.
+        per-model mode a ticket only enters while no model of *another*
+        residency holds a slot: a model outside the loaded group has to wait
+        until the whole co-resident group (every in-flight member included)
+        has drained, while members of the same group never block each other.
+        The ticket's own model must also stay below its cap.
         """
         if not self.per_model_slots:
             return True
         model = ticket.model
+        residency = self._residency(model)
         for running_model, count in self._running_by_model.items():
-            if count > 0 and running_model != model:
+            if count > 0 and self._residency(running_model) != residency:
                 return False
         return self._running_by_model.get(model, 0) < self.model_cap(model)
 
@@ -363,6 +409,13 @@ class Scheduler:
         if head is None:
             return None
         affine = self._affine_head(priority)
+        if (affine is not None and head.model is not None
+                and self._loaded_model is not None
+                and self._same_residency(head.model, self._loaded_model)):
+            # The oldest ticket already targets the loaded residency: serving
+            # it pays no swap, so it must not look like a reorder or spend the
+            # anti-famine budget on a co-resident peer.
+            affine = head
         swap_wanted = affine is not None and affine is not head
         if swap_wanted and self._skips[priority] >= self.affinity_max_skips:
             # Aging under per-model caps: refilling the loaded model would hold
@@ -381,8 +434,20 @@ class Scheduler:
     def _affine_head(self, priority: str) -> Ticket | None:
         if not self.model_affinity or self._loaded_model is None:
             return None
-        per_model = self._by_model[priority].get(self._loaded_model)
-        return per_model.peek() if per_model is not None else None
+        # Affinity is shared by the whole co-resident group: a bge-m3 ticket
+        # behind a loaded Nemotron is as affine as another Nemotron ticket.
+        best: Ticket | None = None
+        members = self._group_members(self._loaded_model)
+        ordered = (self._loaded_model, *(
+            member for member in members if member != self._loaded_model))
+        for member in ordered:
+            per_model = self._by_model[priority].get(member)
+            if per_model is None:
+                continue
+            head = per_model.peek()
+            if head is not None and (best is None or head.enqueued_at < best.enqueued_at):
+                best = head
+        return best
 
     def _pick(self, priority: str) -> Ticket | None:
         """Choose the next ticket of one class: affine first, FIFO otherwise."""
@@ -396,6 +461,10 @@ class Scheduler:
             self._skips[priority] = 0
             return head
         affine = self._affine_head(priority)
+        if (affine is not None and head.model is not None
+                and self._loaded_model is not None
+                and self._same_residency(head.model, self._loaded_model)):
+            affine = head
         if affine is None or affine is head:
             # Nothing to reorder: serve arrival order and clear the budget.
             self._skips[priority] = 0
@@ -419,11 +488,16 @@ class Scheduler:
         ticket.slot = True
         self._running_by_model[ticket.model] = self._running_by_model.get(ticket.model, 0) + 1
         if ticket.model is not None:
-            if self._loaded_model is not None and ticket.model != self._loaded_model:
+            if (self._loaded_model is not None
+                    and not self._same_residency(ticket.model, self._loaded_model)):
                 self._swap_grants += 1
             else:
+                # Same VRAM residency (same model or co-resident group): no
+                # llama-swap reload, so this is an affine grant, not a swap.
                 self._affine_grants += 1
-            # Serving this request loads its model: llama-swap holds one at a time.
+            # Serving this request makes its residency the loaded one. Inside a
+            # co-resident group the loaded model is still the residency, so the
+            # next peer request remains affine and never pays swap_grants.
             self._loaded_model = ticket.model
         if ticket.future is not None:
             ticket.future.set_result(True)

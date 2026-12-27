@@ -52,7 +52,11 @@ class BatchManager(BatchStoreMixin, BatchWorkerMixin, BatchAdapterMixin):
         # deja extrait son groupe.
         self._flush_task: asyncio.Task[None] | None = None
         self._flushes: set[asyncio.Task[None]] = set()
-        # Un seul lot rejoue a la fois. Pas de Ticket du planificateur : son
-        # park_timeout (120 s) faisait echouer les lots par salve des qu'un
-        # client interactif tenait les slots, au lieu d'attendre la fenetre low.
+        # Conserve pour compatibilite : l'execution n'est plus serialisee par
+        # ce verrou. La borne est un semaphore par modele partage entre TOUS
+        # les lots du BatchManager (min(model_cap, low_slots), 1 par defaut) :
+        # deux lots concurrents ne depassent jamais ce que le backend sert en
+        # parallele. Le worker ne prend toujours pas de Ticket du planificateur
+        # (son park_timeout ferait echouer les lots).
+        self._model_semaphores: dict[str, asyncio.Semaphore] = {}
         self._run_lock = asyncio.Lock()

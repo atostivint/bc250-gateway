@@ -117,6 +117,50 @@ def _parse_model_slots(raw: Any) -> dict[str, int]:
     return slots
 
 
+def _parse_co_resident_groups(raw: Any) -> list[list[str]]:
+    """Parse the `[queue] co_resident_groups` list of model groups.
+
+    Opt-in: each entry names models llama-swap keeps resident together (e.g.
+    `[["Nemotron", "bge-m3"], ["stt-fr", "tts-fr"]]`). Two members never block
+    each other or count as a swap; a model outside the group waits until the
+    whole group drains. Empty (default) keeps admission exactly as before.
+    Malformed entries, groups of fewer than two distinct models and models
+    already claimed by an earlier group are ignored with a warning.
+    """
+    if raw is None or raw == []:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        LOG.warning("[queue] co_resident_groups must be a list of model lists: ignored")
+        return []
+    groups: list[list[str]] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, (list, tuple)):
+            LOG.warning("[queue] co_resident_groups entry %r is not a list: ignored", entry)
+            continue
+        members: list[str] = []
+        for value in entry:
+            if not isinstance(value, str):
+                LOG.warning("[queue] co_resident_groups entry %r has a non-string model: ignored",
+                            value)
+                continue
+            name = value.strip()
+            if not name or name in members:
+                continue
+            if name in seen:
+                LOG.warning("[queue] co_resident_groups: model %r already belongs to an "
+                            "earlier group: ignored here", name)
+                continue
+            members.append(name)
+        if len(members) < 2:
+            LOG.warning("[queue] co_resident_groups entry %r needs at least two distinct "
+                        "models: ignored", entry)
+            continue
+        groups.append(members)
+        seen.update(members)
+    return groups
+
+
 def _parse_reasoning_effort_defaults(raw: Any) -> dict[str, str]:
     """Parse the reasoning_defaults.reasoning_effort_defaults table.
 
@@ -221,6 +265,13 @@ class Config:
     # plus d'une place et la file se contente de `backend_slots` : rien n'est mis
     # en parallele sans que l'operateur ne l'ait declare ici.
     model_slots: dict[str, int] = field(default_factory=dict)
+
+    # Groupes de modeles co-residents (opt-in, voir [queue] co_resident_groups) :
+    # liste de groupes de modeles qui tiennent ensemble en VRAM (swap:false).
+    # Deux membres du meme groupe ne se bloquent pas et ne comptent pas comme un
+    # swap ; un modele hors groupe attend que tout le groupe se vide. Vide
+    # (defaut) = comportement inchange.
+    co_resident_groups: list[list[str]] = field(default_factory=list)
 
     # Hors-pointe et batch (voir [queue] low_*) : la priorite basse n'entre
     # qu'en fenetre horaire, quand la carte est deja eveillee (opportuniste),
@@ -405,6 +456,10 @@ class Config:
         # classe pourrait attendre indefiniment derriere les requetes affines.
         c.affinity_max_skips = max(1, int(q.get("affinity_max_skips", c.affinity_max_skips)))
         c.model_slots = _parse_model_slots(q.get("model_slots", {}))
+        c.co_resident_groups = _parse_co_resident_groups(q.get("co_resident_groups", []))
+        if c.co_resident_groups and c.backend_slots <= 0:
+            LOG.warning("[queue] co_resident_groups is set but backend_slots = 0: no "
+                        "admission queue, so the groups never apply")
         if c.model_slots and c.backend_slots <= 0:
             # Sans file, aucune place n'est comptee : le parallelisme par modele
             # est inerte, et l'annoncer evite de croire qu'il agit.
