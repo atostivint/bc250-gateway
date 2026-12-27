@@ -1,6 +1,7 @@
 """O7: batch replay throughput (grouping by model) and priority deferral.
 
-The worker replays `/v1/batches` input lines one upstream call at a time. These
+The worker replays `/v1/batches` input lines grouped by model under the shared
+per-model concurrency bound (one call at a time by default). These
 tests pin the two properties the throughput work was about: lines are replayed
 grouped by model (one backend reload per group, never per line) while each
 `custom_id` keeps its own reply, and a background batch always yields to a high

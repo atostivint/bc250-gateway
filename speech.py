@@ -120,10 +120,30 @@ async def _speech_port_open(url: str, timeout: float = 1.0) -> bool:
     return True
 
 
+# Speech readiness poll: fast enough to cut the cold-start wait, with a light
+# bounded backoff after 10 s so a server that never comes up is not hammered.
+SPEECH_POLL_S = 0.25
+SPEECH_BACKOFF_AFTER_S = 10.0
+SPEECH_BACKOFF_STEP_S = 10.0
+SPEECH_POLL_MAX_S = 1.0
+
+
+def _speech_poll_delay(elapsed_s: float) -> float:
+    """Seconds to sleep between two speech probes after `elapsed_s` seconds.
+
+    0.25 s for the first 10 s, then doubling (0.5 s, 1 s) capped at 1 s.
+    """
+    if elapsed_s < SPEECH_BACKOFF_AFTER_S:
+        return SPEECH_POLL_S
+    steps = int((elapsed_s - SPEECH_BACKOFF_AFTER_S) // SPEECH_BACKOFF_STEP_S)
+    return min(SPEECH_POLL_MAX_S, SPEECH_POLL_S * (2 ** (steps + 1)))
+
+
 async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
     """Poll the speech server TCP port until it accepts connections or times out."""
     host, port = _speech_endpoint(url)
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     while time.monotonic() < deadline:
         try:
             _, writer = await asyncio.wait_for(
@@ -135,7 +155,11 @@ async def _wait_for_speech(gw: Gateway, url: str, timeout: float) -> bool:
             return True
         except Exception:
             pass
-        await asyncio.sleep(2.0)
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        delay = _speech_poll_delay(now - started)
+        await asyncio.sleep(min(delay, max(0.0, deadline - now)))
     return False
 
 

@@ -135,6 +135,7 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[queue] model_affinity` | serve the model already in VRAM first, *inside one priority class*, instead of paying a 20-60 s reload (default `true`; only acts when the request names its model) |
 | `[queue] affinity_max_skips` | how many grants may pass over the oldest waiting request of a class before it goes next whatever the swap costs (default `3`, minimum `1`: anti-starvation) |
 | `[queue] model_slots` | **opt-in** concurrency per model, as a table: `model_slots = { "qwen3-32b" = 2 }` lets that one model hold two slots at once (every other model keeps one). Declare a model only where the backend really serves it with `--parallel N`; empty (default) leaves admission global, and nothing is ever run in parallel on a guess. While a model holds slots, no other model is admitted: its slots have to drain first |
+| `[queue] co_resident_groups` | **opt-in** groups of models that live in VRAM together (e.g. `[["Nemotron", "bge-m3"], ["stt-fr", "tts-fr"]]`). Members never block each other or count as a swap (`affine_grants`, no `affinity_max_skips` spent), each keeps its own `model_cap`; any model outside the group waits until the whole group in flight has drained. Empty (default) keeps the previous one-model-at-a-time behaviour |
 | `[queue] low_allowed_hours` | windows (`["22:00-06:00"]`, `"HH:MM-HH:MM"`, midnight wrap allowed) when `low` work may run; empty = always (default) |
 | `[queue] low_allow_when_awake` | accept `low` work immediately whenever the node is already `ready` (default `true`) |
 | `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`, and a failed lookup is cached for the same delay before falling back to `low_allowed_hours`) |
@@ -287,6 +288,49 @@ What it does, and does not:
   stops refilling the busy model on purpose, lets it drain and serves the oldest
   request of the queue, so a model with a steady stream of requests cannot hold
   the slots forever.
+
+#### Co-resident model groups (opt-in)
+
+Some llama-swap entries keep several models loaded at once (`swap: false`), so
+switching between them costs 0 ms, not a reload. Declare them as groups:
+
+```toml
+[queue]
+backend_slots = 3
+low_slots = 2
+model_slots = { "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL" = 2 }
+co_resident_groups = [
+  ["NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL", "bge-m3-q8_0"],
+  ["stt-fr", "tts-fr"],
+]
+```
+
+- **Members of one group never block each other.** They can hold slots at the
+  same time (each within its own `model_cap`, global `slot_limit`/`low_slots`
+  still apply), and switching from one member to another counts as an affine
+  grant, never as a swap, without spending `affinity_max_skips`. Affinity is
+  shared at group level: a `bge-m3` request is as affine as another Nemotron
+  request while either is loaded.
+- **A model outside the group drains the whole group.** Before a heavy model
+  is loaded, every in-flight member of the currently loaded group (including
+  co-resident peers) must release its slot. The swap is then counted once.
+- **Empty default = previous behaviour.** With no `co_resident_groups` entry
+  the queue is unchanged. Declaring a group turns per-model admission on (an
+  undeclared model keeps one slot, exactly as with `model_slots`).
+
+### Batch replay concurrency
+
+The OpenAI batch worker still groups input lines by model (`_replay_plan`), but
+inside one model group it keeps up to `min(sched.model_cap(model),
+[queue] low_slots)` requests in flight (1 for a model not declared in
+`model_slots`, so the default stays strictly sequential). That bound is a
+semaphore shared per model across **all concurrent batches** of the manager
+(resumed batches, API and adapter), so two batches of the same model can never
+exceed `model_cap`/`low_slots` together. High-priority traffic or a live speech
+session parks new lines immediately while in-flight lines finish; rows are
+written atomically one JSONL line at a time (completion order for concurrent
+lines) with a final `fsync`, and the upstream HTTP client reuses keep-alive
+connections (no forced `Connection: close`).
 
 ### Auto slot-cache (opt-in)
 

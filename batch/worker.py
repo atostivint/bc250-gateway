@@ -18,7 +18,7 @@ BATCH_WINDOW_S = 24 * 3600
 
 
 class BatchWorkerMixin:
-    """Resumes, replays and finalizes a batch; one upstream call at a time."""
+    """Resumes, replays and finalizes a batch with bounded per-model concurrency."""
 
     # Une ligne differee est re-verifiee a ce rythme : un lot cede vite, il ne
     # bloque pas le noeud en attendant une fenetre.
@@ -116,7 +116,26 @@ class BatchWorkerMixin:
             await asyncio.sleep(min(self.READY_POLL_S, end - time.monotonic()))
 
     # -- worker ------------------------------------------------------------- #
-    async def _admitted(self, deadline: float, item: dict[str, Any] | None = None) -> bool:
+    def _high_pressure_excluding(self, own_active: int) -> bool:
+        """Like `_high_pressure`, ignoring this group's own fallback slots.
+
+        A scheduler snapshot already separates high-priority traffic. Only the
+        no-scheduler fallback counts every active request, where a parallel
+        batch group would otherwise block itself after its first line.
+        """
+        if own_active <= 0 or not self._high_pressure():
+            return False
+        # Respect an overridden _high_pressure: its True is authoritative.
+        if getattr(self._high_pressure, "__func__", None) is not BatchWorkerMixin._high_pressure:
+            return True
+        sched = getattr(self.gw, "sched", None)
+        snapshot = getattr(sched, "snapshot", None)
+        if callable(snapshot) and getattr(sched, "enabled", True):
+            return True
+        return getattr(self.gw, "active_requests", 0) > own_active
+
+    async def _admitted(self, deadline: float, item: dict[str, Any] | None = None,
+                        own_active: int = 0) -> bool:
         """Wait for the gateway's low-priority window; never bypass it."""
         item = item or {}
         while time.monotonic() < deadline:
@@ -124,7 +143,9 @@ class BatchWorkerMixin:
                 # La conversation occupe le modele que la ligne chargerait.
                 await asyncio.sleep(self.YIELD_S)
                 continue
-            if self._high_pressure():
+            high = (self._high_pressure_excluding(own_active)
+                    if own_active > 0 else self._high_pressure())
+            if high:
                 await asyncio.sleep(self.YIELD_S)
                 continue
             allowed, retry_s, _reason = await self.gw.check_low_admission()
@@ -133,6 +154,32 @@ class BatchWorkerMixin:
             await self._probe_sleep(retry_s, deadline)
         return False
 
+    def _batch_concurrency(self, model: str) -> int:
+        """How many lines of one model group may be in flight at once.
+
+        `min(sched.model_cap(model), cfg.low_slots)`; an undeclared model keeps
+        one line at a time (retro-compatible serial replay).
+        """
+        sched = getattr(self.gw, "sched", None)
+        cap_fn = getattr(sched, "model_cap", None)
+        if callable(cap_fn):
+            try:
+                model_cap = int(cap_fn(model))
+            except (TypeError, ValueError):
+                model_cap = 1
+        else:
+            slots = getattr(sched, "model_slots", None)
+            try:
+                model_cap = int(slots.get(model, 1)) if isinstance(slots, dict) else 1
+            except (TypeError, ValueError):
+                model_cap = 1
+        cfg = getattr(self, "cfg", None)
+        try:
+            low_slots = int(getattr(cfg, "low_slots", 1))
+        except (TypeError, ValueError):
+            low_slots = 1
+        return max(1, min(model_cap, max(1, low_slots)))
+
     async def _execute_one(self, item: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         # Copie profonde : reasoning_fn mute le corps, qui appartient a la ligne
         # d'entree. Le round-trip json d'avant payait deux serialisations
@@ -140,7 +187,9 @@ class BatchWorkerMixin:
         body = copy.deepcopy(item["body"])
         self.reasoning_fn(self.cfg, item["url"].lstrip("/"), body)
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-        headers = {"Content-Type": "application/json", "Connection": "close"}
+        # Keep-alive: reuse the gateway's pooled httpx client instead of forcing
+        # a fresh TCP connection for every line.
+        headers = {"Content-Type": "application/json"}
         r = await self.gw._client.post(
             self.cfg.backend_url + item["url"], headers=headers, content=payload,
             timeout=httpx_timeout(),
@@ -254,6 +303,105 @@ class BatchWorkerMixin:
         ordered = [index for indexes in groups.values() for index in indexes]
         return [(index, lines[index]) for index in [*ordered, *malformed]]
 
+    def _model_semaphore(self, model: str) -> asyncio.Semaphore:
+        """Shared per-model bound across every batch of this BatchManager.
+
+        The bound must not live inside one `_run_group` invocation: several
+        batches (resumed after restart, submitted via the API or the adapter)
+        run at the same time and would each add their own concurrency on top of
+        the backend's `--parallel N`. The semaphore is created lazily on the
+        running loop and sized `min(model_cap(model), low_slots)`.
+        """
+        semaphores = getattr(self, "_model_semaphores", None)
+        if semaphores is None:
+            semaphores = {}
+            self._model_semaphores = semaphores
+        sem = semaphores.get(model)
+        if sem is None:
+            sem = asyncio.Semaphore(self._batch_concurrency(model))
+            semaphores[model] = sem
+        return sem
+
+    async def _run_group(self, group: list[tuple[int, str, dict[str, Any]]],
+                         model: str, deadline: float, batch_id: str,
+                         write_row: Any) -> None:
+        """Replay one model group under the shared per-model bound.
+
+        Up to `min(model_cap(model), low_slots)` lines of this model run at
+        once across all concurrent batches of the manager. Workers pull lines
+        in plan order, so capacity is refilled as soon as a line finishes. Once
+        high pressure or a live speech session holds the node, `_admitted`
+        parks the next line (no new upstream call) while already in-flight
+        lines finish and write their row. Rows are written synchronously under
+        the event loop (atomic per line, completion order for concurrent lines,
+        never interleaved); the final fsync happens once the whole batch is
+        done. Cancellation awaits the workers so every in-flight request
+        releases its active slot and semaphore place, and only fully written
+        rows count as done for a resume.
+        """
+        cap = self._batch_concurrency(model)
+        limiter = self._model_semaphore(model)
+        pending = iter(group)
+        inflight = [0]
+
+        async def worker() -> None:
+            item: dict[str, Any] | None = None
+            while True:
+                if item is None:
+                    try:
+                        _index, _line, item = next(pending)
+                    except StopIteration:
+                        return
+                    latest = self._load_batch(batch_id)
+                    if latest is not None and latest.get("status") == "cancelled":
+                        return
+                own = inflight[0] if cap > 1 else 0
+                admitted = await self._admitted(deadline, item, own_active=own)
+                if not admitted:
+                    async with limiter:
+                        row = await self._replay_item(item, False)
+                    write_row(row)
+                    item = None
+                    continue
+                retry = False
+                row = None
+                async with limiter:
+                    # Admission was granted before waiting for the shared place:
+                    # re-check what may have changed meanwhile (high pressure,
+                    # live speech session, deadline). Release and park instead
+                    # of sending when the node became busy.
+                    own_now = inflight[0] if cap > 1 else 0
+                    high = (self._high_pressure_excluding(own_now)
+                            if own_now > 0 else self._high_pressure())
+                    if ((self._speech_blocked(item) and self._speech_session_live())
+                            or high):
+                        retry = True
+                    elif time.monotonic() >= deadline:
+                        row = await self._replay_item(item, False)
+                    else:
+                        if cap > 1:
+                            inflight[0] += 1
+                        try:
+                            row = await self._replay_item(item, True)
+                        finally:
+                            if cap > 1:
+                                inflight[0] -= 1
+                if retry:
+                    continue
+                write_row(row)
+                item = None
+
+        workers = [asyncio.create_task(worker())
+                   for _ in range(min(cap, len(group)))]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for task in workers:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+
     async def _run(self, batch_id: str) -> None:
         ev = self._done_events.setdefault(batch_id, asyncio.Event())
         try:
@@ -303,12 +451,36 @@ class BatchWorkerMixin:
 
             malformed = False
             fh = out.open("a", encoding="utf-8")
+
+            def write_row(row: dict[str, Any]) -> None:
+                # Synchronous and never interleaved: the event loop runs one
+                # task at a time and there is no await between these writes.
+                # Rows land in completion order for concurrent lines.
+                nonlocal completed, failed
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fh.flush()
+                cid = row.get("custom_id")
+                if isinstance(cid, str):
+                    done_ids.add(cid)
+                if row["response"]["status_code"] == 200:
+                    completed += 1
+                else:
+                    failed += 1
+                meta["request_counts"] = {"total": len(lines), "completed": completed, "failed": failed}
+                self._save_batch(batch_id, meta)
+
             try:
-                for index, line in self._replay_plan(lines):
+                parsed = [
+                    (index, line, *self._parse_line(line, index))
+                    for index, line in self._replay_plan(lines)
+                ]
+                claimed_ids: set[str] = set(done_ids)
+                pos = 0
+                while pos < len(parsed):
                     latest = self._load_batch(batch_id)
                     if latest is not None and latest.get("status") == "cancelled":
                         return
-                    item, parse_error = self._parse_line(line, index)
+                    _index, _line, item, parse_error = parsed[pos]
                     if item is None:
                         # Une ligne invalide ne doit pas tuer le worker : le lot
                         # resterait `in_progress` et serait relance a chaque
@@ -316,33 +488,30 @@ class BatchWorkerMixin:
                         # custom_id et on marque le lot `failed` en sortie.
                         custom_id, message = parse_error
                         row = self._error_row(custom_id, 400, message)
-                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        fh.flush()
-                        done_ids.add(custom_id)
-                        failed += 1
+                        write_row(row)
                         malformed = True
-                        meta["request_counts"] = {"total": len(lines), "completed": completed, "failed": failed}
-                        self._save_batch(batch_id, meta)
+                        pos += 1
                         continue
-                    custom_id = item["custom_id"]
-                    if custom_id in done_ids:
-                        continue
-                    # L'admission se fait hors verrou : sinon un lot qui attend
-                    # la fenetre hors pointe bloque l'entree des autres lots
-                    # dans cette meme fenetre. Seule l'execution upstream reste
-                    # serialisee, ce qui garde active_requests a 1.
-                    admitted = await self._admitted(deadline, item)
-                    async with self._run_lock:
-                        row = await self._replay_item(item, admitted)
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    fh.flush()
-                    done_ids.add(custom_id)
-                    if row["response"]["status_code"] == 200:
-                        completed += 1
-                    else:
-                        failed += 1
-                    meta["request_counts"] = {"total": len(lines), "completed": completed, "failed": failed}
-                    self._save_batch(batch_id, meta)
+                    model_key = self._model_of(item)
+                    group: list[tuple[int, str, dict[str, Any]]] = []
+                    while pos < len(parsed):
+                        g_index, g_line, g_item, _g_error = parsed[pos]
+                        if g_item is None or self._model_of(g_item) != model_key:
+                            break
+                        cid = g_item["custom_id"]
+                        if cid not in claimed_ids:
+                            # `claimed_ids` also covers lines already launched in
+                            # this run: a duplicate custom_id is never replayed
+                            # twice while its first row is still in flight.
+                            claimed_ids.add(cid)
+                            group.append((g_index, g_line, g_item))
+                        pos += 1
+                    if group:
+                        await self._run_group(group, model_key, deadline, batch_id,
+                                              write_row)
+                latest = self._load_batch(batch_id)
+                if latest is not None and latest.get("status") == "cancelled":
+                    return
                 # fsync avant de declarer le lot termine : un redemarrage juste
                 # apres ne doit pas perdre des lignes deja comptees.
                 fh.flush()

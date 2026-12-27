@@ -13,10 +13,13 @@ OpenAI SDK uses for Batch API work:
     POST /v1/batches/{id}/cancel
 
 A batch is a JSONL file of OpenAI batch request lines. Each line is replayed
-through the gateway's low-priority admission window, serialized by `_run_lock`
-so bursts never race or hit the interactive scheduler timeout, and the reply is
-written to an output JSONL file in the standard Batch API shape. State lives on
-the gateway PVC so a pod restart does not lose a running batch.
+through the gateway's low-priority admission window. In-flight lines are bounded
+per model by a BatchManager-wide semaphore sized
+`min(sched.model_cap(model), queue.low_slots)` (default `1` for an undeclared
+model), shared across all concurrent batches so neither resumed batches nor the
+API/adapter can exceed the backend's parallelism. Replies are written atomically
+to an output JSONL file in the standard Batch API shape. State lives on the
+gateway PVC so a pod restart does not lose a running batch.
 
 No credential is ever stored here: authentication is delegated to the gateway.
 """

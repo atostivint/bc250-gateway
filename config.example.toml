@@ -64,6 +64,18 @@ affinity_max_skips = 3
 # doivent se vider d'abord (llama-swap ne tient qu'un modèle en VRAM).
 model_slots = {}                    # ex. : { "qwen3-32b" = 2 }
 
+# Groupes de modeles co-residents (opt-in, VIDE PAR DEFAUT = desactive). Liste
+# de listes de modeles qui tiennent ensemble en VRAM sans swap (llama-swap
+# "swap: false") : deux membres du meme groupe ne se bloquent jamais et leurs
+# echanches comptent comme affinite (affine_grants), pas comme un swap
+# (swap_grants), sans consommer affinity_max_skips. Tout modele hors groupe
+# attend que TOUT le groupe en vol (chaque requete co-residente) se vide avant
+# de charger le sien. Exemple :
+# co_resident_groups = [["NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL", "bge-m3-q8_0"], ["stt-fr", "tts-fr"]]
+# Declarer un groupe active aussi l'admission par modele (cap par defaut 1 par
+# modele, model_cap(model) dans model_slots pour en elargir un).
+co_resident_groups = []
+
 # Hors-pointe : la priorité basse n'entre qu'en fenêtre horaire (heure locale de
 # la passerelle). Format "HH:MM-HH:MM" ; "22:00-06:00" passe minuit. Liste
 # vide = toujours ouvert (comportement historique).
@@ -102,6 +114,9 @@ low_batch_interval_s = 0.0
 #                             # un 502 diagnostique (borne interne)
 # adapter_result_timeout_s = 86400.0  # attente max d'un résultat côté requête
 #                                     # cliente (une nuit entière)
+# Le worker rejoue chaque groupe de modele avec jusqu'a
+# min(model_cap(modele), queue.low_slots) requetes en vol (1 par defaut pour un
+# modele non declare dans model_slots). Connexions HTTP reutilisees (keep-alive).
 
 # Auto slot-cache : save/restore automatique du préfixe système + définitions
 # d'outils d'une requête /v1/chat/completions à travers les swaps llama-swap
