@@ -72,6 +72,7 @@ from slot_cache import SlotCacheManager
 from speech import (SpeechMixin, _bridge_realtime, _wait_for_speech, install_lfm3_realtime,
                     install_realtime)
 from telemetry import record_auth_reject
+from warmup import WarmupManager
 
 LOG = logging.getLogger("bc250-gateway")
 
@@ -119,6 +120,7 @@ __all__ = [
     "Scheduler",
     "SlotCacheManager",
     "Ticket",
+    "WarmupManager",
     "_admit_then_stream",
     "_bridge_realtime",
     "_parse_night_hours",
@@ -166,6 +168,9 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         self.last_high_request = 0.0
         self.last_low_request = 0.0
         self.active_requests = 0
+        # Models of the requests currently in flight or parked: the post-wake
+        # warmup only starts when none of them targets another model.
+        self.active_models: dict[str | None, int] = {}
         self.active_speech_sessions = 0
         self.speech_running = False
         self.last_speech_activity = 0.0
@@ -207,6 +212,9 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # Routage en cascade (opt-in, [cascade]) : alias virtuel -> pack rapide
         # deja charge -> escalade deterministe vers le modele lourd.
         self.cascade = CascadeManager(cfg)
+        # Warmup au reveil (opt-in, [warmup]) : pre-charge le modele daily-driver
+        # des que la carte passe ready sans requete ciblee. Desactive par defaut.
+        self.warmup = WarmupManager(cfg)
         self._models_cache: dict[str, Any] | None = None
         self._client: httpx.AsyncClient = build_upstream_client()
         self._load_models_cache()
@@ -248,6 +256,16 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         try:
             await super().note_backend_error(exc, where)
         finally:
+            # PowerMixin may have cancelled the warmup (state asleep); if the
+            # node still answers, the warmup shares the pool about to be
+            # dropped, so cancel it too. Either way, wait until its task has
+            # really ended before closing the client under it.
+            warmup = getattr(self, "warmup", None)
+            if warmup is not None:
+                try:
+                    await warmup.close("backend_error")
+                except Exception as close_exc:  # noqa: BLE001 - close never blocks the recycle
+                    LOG.debug("warmup close after backend error ignored: %s", close_exc)
             await self.recycle_upstream_client(f"backend error in {where}")
 
     async def sleep_backend(self) -> bool:
@@ -255,7 +273,26 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         try:
             return await super().sleep_backend()
         finally:
+            # PowerMixin.sleep_backend() cancels the warmup when the shutdown
+            # claims the state machine. The pool is recycled unconditionally on
+            # the way out, so wait for the cancelled task to finish unwinding
+            # its HTTP call first (and cancel one still running if the shutdown
+            # was refused for another reason).
+            warmup = getattr(self, "warmup", None)
+            if warmup is not None:
+                try:
+                    await warmup.close("sleep")
+                except Exception as exc:  # noqa: BLE001 - close never blocks sleep
+                    LOG.debug("warmup close after sleep ignored: %s", exc)
             await self.recycle_upstream_client("sleep")
+
+    def note_active_model(self, model: str | None, delta: int) -> None:
+        """Track the models of in-flight requests (warmup eligibility)."""
+        count = self.active_models.get(model, 0) + delta
+        if count > 0:
+            self.active_models[model] = count
+        else:
+            self.active_models.pop(model, None)
 
     def note_request(self, priority: str, real: bool = True) -> None:
         """Account an admitted request; only a served one moves the idle clock.
@@ -302,6 +339,7 @@ async def _shutdown_app(app: FastAPI, gw: Gateway) -> None:
     task = getattr(app.state, "monitor", None)
     if task:
         task.cancel()
+    await gw.warmup.close()
     await flush_batch_store(app)
     await gw.slot_cache.close()
     await gw.recycle_upstream_client("shutdown")

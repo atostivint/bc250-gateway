@@ -243,10 +243,18 @@ def install_realtime(app: FastAPI, gw: Gateway,
             await websocket.accept()
             if gw.state != "ready":
                 LOG.info("speech bridge: holding %s during cold start", websocket.client)
-                if not await gw.ensure_ready():
+                # Non-warmable wake: a speech session must never create a chat
+                # model warmup, not even briefly (snapshot stays skipped).
+                if not await gw.ensure_ready(warmup=False):
                     await websocket.close(code=1013, reason="backend unavailable")
                     return
 
+            # A live speech session preempts a warmup already in flight from an
+            # earlier untargeted wake: loading a chat model now would fight the
+            # speech server for VRAM.
+            warmup = getattr(gw, "warmup", None)
+            if warmup is not None:
+                warmup.on_request(None, "high")
             await gw.ensure_speech_started()
             gw.note_request("high")
             if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
@@ -546,9 +554,17 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
         await websocket.accept()
         if gw.state != "ready":
             LOG.info("lfm3 realtime: holding %s during cold start", websocket.client)
-            if not await gw.ensure_ready():
+            # Non-warmable wake: a Realtime session must never create a chat
+            # model warmup, not even briefly (snapshot stays skipped).
+            if not await gw.ensure_ready(warmup=False):
                 await websocket.close(code=1013, reason="backend unavailable")
                 return
+
+        # A live realtime session preempts a warmup already in flight from an
+        # earlier untargeted wake.
+        warmup = getattr(gw, "warmup", None)
+        if warmup is not None:
+            warmup.on_request(None, "high")
 
         # Never start an LFM3 session over an idle Conduit speech server;
         # stop_speech_if_running refuses while a phone call is active.

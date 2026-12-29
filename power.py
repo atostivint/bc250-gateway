@@ -76,6 +76,9 @@ class PowerMixin:
             else:
                 self.state = "asleep"
                 self.speech_running = False
+                warmup = getattr(self, "warmup", None)
+                if warmup is not None:
+                    warmup.cancel("sleep")
 
     def keep_awake(self) -> bool:
         """Read the keep-awake flag without blocking the event loop.
@@ -139,6 +142,11 @@ class PowerMixin:
             self.maintenance.saved_keep_awake = self.keep_awake()
         self.maintenance.enable(reason, ttl_s)
         self.set_keep_awake(True)
+        # Maintenance stops ALL inference: an in-flight post-wake warmup must
+        # not keep hammering the backend for its whole timeout.
+        warmup = getattr(self, "warmup", None)
+        if warmup is not None:
+            warmup.cancel("maintenance")
         LOG.info("maintenance enabled: %r, ttl=%ss", reason, ttl_s)
 
     def disable_maintenance(self) -> None:
@@ -210,8 +218,15 @@ class PowerMixin:
             interval = min(interval * 2, self.cfg.poll_interval)
         return False
 
-    async def ensure_ready(self) -> bool:
-        """Wake the backend if needed. Single flight: concurrent callers share one wake."""
+    async def ensure_ready(self, model: str | None = None, *, warmup: bool = True) -> bool:
+        """Wake the backend if needed. Single flight: concurrent callers share one wake.
+
+        ``model`` is the model the caller is about to use when it knows it. A
+        wake claimed by a targeted caller never starts the post-wake warmup:
+        that request loads its own model. ``warmup=False`` marks a wake that
+        must never warm a model at all (Realtime/speech sessions): it is
+        recorded as skipped without creating a task.
+        """
         if self.state == "ready":
             return True
         async with self._lock:
@@ -234,6 +249,17 @@ class PowerMixin:
                 LOG.info("backend ready (cold start %.1fs)", self.last_wake_duration_s)
                 if self.cfg.post_wake_check_command:
                     asyncio.create_task(self._run_post_wake_check())
+                # Warmup (opt-in, [warmup]): right after waking -> ready, in the
+                # background. maybe_start() never awaits and never raises, so the
+                # wake verdict and the caller are never held up by it.
+                warmup_mgr = getattr(self, "warmup", None)
+                if warmup_mgr is not None:
+                    try:
+                        warmup_mgr.maybe_start(
+                            self, wake_model=model,
+                            ineligible_reason=None if warmup else "speech_active")
+                    except Exception as exc:  # noqa: BLE001 - warmup never fails a wake
+                        LOG.warning("warmup start failed: %s", exc)
             else:
                 self.state = "asleep"
             return ok
@@ -404,6 +430,12 @@ class PowerMixin:
             self.state = "sleeping"
             self._sleep_started_at = time.monotonic()
             started = self._sleep_started_at
+            # Leaving ready for a shutdown (idle, admin or monitor): drop any
+            # in-flight warmup before the sequence starts and before the
+            # upstream pool is recycled under its POST.
+            warmup = getattr(self, "warmup", None)
+            if warmup is not None:
+                warmup.cancel("sleep")
 
         # The sequence itself runs *outside* the lock: it lasts minutes, and
         # ensure_ready()/note_backend_error() must not queue behind it. Every
@@ -498,6 +530,9 @@ class PowerMixin:
                             LOG.warning("backend unreachable -> asleep")
                             if await self._set_state("asleep", expected="ready"):
                                 self.speech_running = False
+                                warmup = getattr(self, "warmup", None)
+                                if warmup is not None:
+                                    warmup.cancel("sleep")
                         continue
                     self.consecutive_wake_failures = 0
                     if (

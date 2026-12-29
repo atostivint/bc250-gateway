@@ -99,7 +99,8 @@ async def _release_upstream(enter: asyncio.Future, cm: Any) -> None:
 
 def _tracked(gw: Gateway, agen, priority: str = "high",
              trace: RequestTrace | None = None,
-             served: dict[str, bool] | None = None):
+             served: dict[str, bool] | None = None,
+             model: str | None = None):
     """Keep idle clock refreshed per streamed chunk and release active_requests on exit.
 
     Closing the generator is also what closes the request for observability: a
@@ -118,6 +119,7 @@ def _tracked(gw: Gateway, agen, priority: str = "high",
                 yield chunk
         finally:
             gw.active_requests = max(0, gw.active_requests - 1)
+            gw.note_active_model(model, -1)
             gw.note_request(priority, real=served is None or served["real"])
             if trace is not None:
                 trace.finish()
@@ -267,10 +269,11 @@ async def _stream_when_ready(gw: Gateway, priority: str, method: str, url: str,
         yield chunk
 
 
-async def _wake_comments(gw: Gateway, started: float, result: dict[str, bool]):
+async def _wake_comments(gw: Gateway, started: float, result: dict[str, bool],
+                         model: str | None = None):
     """Emit ': bc250-waking' comments while the machine boots; sets result['ok']."""
     yield b": bc250-waking\n\n"
-    wake_task = asyncio.create_task(gw.ensure_ready())
+    wake_task = asyncio.create_task(gw.ensure_ready(model))
     state_hint = 5
     while not wake_task.done():
         done, _ = await asyncio.wait({wake_task}, timeout=state_hint)
@@ -351,7 +354,7 @@ async def _wake_then_stream(gw: Gateway, method: str, url: str, headers: dict[st
     """Emit SSE comments while the machine boots, then the real stream."""
     started = time.monotonic()
     result: dict[str, bool] = {"ok": False}
-    async for chunk in _wake_comments(gw, started, result):
+    async for chunk in _wake_comments(gw, started, result, model=model):
         yield chunk
     if not result["ok"]:
         yield sse_error({"detail": "BC-250 failed to wake"})
@@ -527,6 +530,16 @@ def install_proxy(app: FastAPI, gw: Gateway,
                                       separators=(",", ":")).encode()
                     req_model = heavy
 
+        # Warmup (opt-in, fail-open): an admitted user request preempts an
+        # in-flight post-wake warmup when it is high priority or targets
+        # another model. A no-op when no warmup is running.
+        warmup_mgr = getattr(gw, "warmup", None)
+        if warmup_mgr is not None:
+            try:
+                warmup_mgr.on_request(req_model, priority)
+            except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                LOG.debug("warmup on_request ignored: %s", exc)
+
         # Auto slot-cache (opt-in, fail-open): the context is only a
         # fingerprint + counters, no I/O happens here. None for every path,
         # endpoint or config that does not take part. A cascade plan skips it:
@@ -548,6 +561,8 @@ def install_proxy(app: FastAPI, gw: Gateway,
         # failure or a pre-upstream refusal must not keep the node awake (D5).
         gw.note_request(priority, real=False)
         gw.active_requests += 1
+        tracked_model = req_model
+        gw.note_active_model(tracked_model, 1)
         handed_to_stream = False
         status: int | None = None
         was_ready_at_entry = (gw.state == "ready")
@@ -572,7 +587,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                     _tracked(gw, _admit_then_stream(gw, priority, request.method, url,
                                                     fwd_headers, body, req_model,
                                                     trace=trace, served=served, slot=slot),
-                             priority=priority, trace=trace, served=served),
+                             priority=priority, trace=trace, served=served, model=tracked_model),
                     media_type="text/event-stream",
                     headers=stream_headers,
                 )
@@ -609,7 +624,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                     return JSONResponse(low_wake_refusal(), status_code=503)
                 else:
                     t_wake = time.monotonic()
-                    ok = await gw.ensure_ready()
+                    ok = await gw.ensure_ready(req_model)
                     wake_ms = int(round((time.monotonic() - t_wake) * 1000))
 
                 if not ok:
@@ -691,6 +706,7 @@ def install_proxy(app: FastAPI, gw: Gateway,
                 record_request(model=req_model, priority=priority,
                                status_class=status_class(status))
                 gw.active_requests = max(0, gw.active_requests - 1)
+                gw.note_active_model(tracked_model, -1)
                 # A streamed request is closed by _tracked once its last chunk
                 # left; finish() is idempotent, so an early refusal that already
                 # closed the trace is a no-op here.

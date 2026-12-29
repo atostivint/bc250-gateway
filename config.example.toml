@@ -171,6 +171,20 @@ low_batch_interval_s = 0.0
 # hot_probe_timeout_s = 1.5
 # hot_check_ttl_s = 5.0
 
+# Warmup au reveil (ticket #416). DESACTIVE PAR DEFAUT (opt-in).
+# llama-swap demarre a vide : le premier appel apres un reveil paie 10-25 s de
+# chargement GGUF (M.2 PCIe 2.0 x2), en plus du cold swap. Active, des que la
+# carte passe waking -> ready SANS requete utilisateur ciblee, la passerelle
+# envoie en tache de fond une requete minimale (max_tokens = 1) au modele
+# daily-driver pour que les poids se chargent pendant le boot. Jamais bloquant,
+# aucun slot de la file consomme, aucun swap inverse ; abandonne si une requete
+# haute priorite ou pour un autre modele arrive, jamais reessaye en boucle.
+# Etat et compteurs : /admin/status -> "warmup", /metrics -> bc250_gateway_warmup_*.
+# [warmup]
+# enabled = true
+# model = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL"  # vide = cascade.fast_model (pack daily-driver)
+# timeout_s = 180.0            # borne du POST de pre-chargement (minimum 1 s)
+
 [backend]
 # La BC-250, vue depuis le cluster (vérifié : 200 sur /health depuis un pod).
 # ⚠️ Adresse IP : poser une réservation DHCP eero pour la carte, sinon un bail

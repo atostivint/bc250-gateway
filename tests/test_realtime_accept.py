@@ -27,7 +27,7 @@ def test_speech_bridge_accepts_websocket_before_cold_start(tmp_path, monkeypatch
 
     release = threading.Event()
 
-    async def slow_ensure_ready() -> bool:
+    async def slow_ensure_ready(*_args: object, **_kwargs: object) -> bool:
         while not release.is_set():
             await asyncio.sleep(0.01)
         return True

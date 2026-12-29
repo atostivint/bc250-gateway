@@ -371,6 +371,17 @@ class Config:
     cascade_hot_probe_timeout_s: float = 1.5
     cascade_hot_check_ttl_s: float = 5.0
 
+    # Pre-chargement (warmup) du modele daily-driver au reveil (voir [warmup] et
+    # warmup.py, ticket #416). Opt-in : desactive par defaut. Une requete
+    # minimale (max_tokens = 1) est envoyee au modele cible des que la carte
+    # passe waking -> ready, pour que llama-swap charge les poids pendant le
+    # boot au lieu de payer 10-25 s au premier appel. Jamais bloquant, aucun
+    # slot de la file, aucun swap inverse. `warmup_model` vide = repli sur
+    # `cascade_fast_model` (le pack daily-driver resident).
+    warmup_enabled: bool = False
+    warmup_model: str = ""
+    warmup_timeout_s: float = 180.0
+
     # Raisonnement des modeles qui le font par defaut. Un client qui envoie
     # deja le champ garde toujours la main. Voir apply_reasoning_defaults().
     reasoning_chat_template_disable: set[str] = field(default_factory=set)
@@ -402,6 +413,20 @@ class Config:
 
     keepawake_file: str = "/var/lib/bc250-gateway/keep-awake"
     monitor_interval: float = 15.0
+
+    def resolved_warmup_model(self) -> str:
+        """Model warmed after a wake: `[warmup] model`, else the daily-driver pack.
+
+        No `[gateway] default_model` exists in this repository. The equivalent
+        already configured is the resident daily-driver pack named as cascade's
+        `fast_model` (Nemotron-E4B by default): an explicit `warmup_model`
+        wins, an empty one falls back to it, and both empty leave the warmup
+        with nothing to load (disabled with a warning at load time).
+        """
+        explicit = str(self.warmup_model or "").strip()
+        if explicit:
+            return explicit
+        return str(self.cascade_fast_model or "").strip()
 
     def resolved_park_timeout(self) -> float:
         """park_timeout as the scheduler must use it.
@@ -594,6 +619,38 @@ class Config:
                 c.cascade_fast_model, c.cascade_heavy_model}:
             LOG.warning("[cascade] alias collides with a real model id: disabled")
             c.cascade_enabled = False
+
+        wu = raw.get("warmup", {})
+        if not isinstance(wu, dict):
+            LOG.warning("[warmup] must be a table: ignored")
+            wu = {}
+        enabled_raw = wu.get("enabled", c.warmup_enabled)
+        if isinstance(enabled_raw, bool):
+            c.warmup_enabled = enabled_raw
+        else:
+            LOG.warning("[warmup] enabled = %r is not a boolean: keeping %s",
+                        enabled_raw, c.warmup_enabled)
+        model_raw = wu.get("model", c.warmup_model)
+        if isinstance(model_raw, str):
+            c.warmup_model = model_raw.strip()
+        else:
+            LOG.warning("[warmup] model = %r is not a string: ignored (fallback model)", model_raw)
+            c.warmup_model = ""
+        timeout_raw = wu.get("timeout_s", c.warmup_timeout_s)
+        try:
+            if isinstance(timeout_raw, bool):
+                raise TypeError("boolean is not a timeout")
+            timeout = float(timeout_raw)
+            if not math.isfinite(timeout):
+                raise ValueError("timeout must be finite")
+            c.warmup_timeout_s = max(1.0, timeout)
+        except (TypeError, ValueError):
+            LOG.warning("[warmup] timeout_s = %r is not a positive number: keeping %gs",
+                        timeout_raw, c.warmup_timeout_s)
+        if c.warmup_enabled and not c.resolved_warmup_model():
+            LOG.warning("[warmup] enabled = true but neither warmup.model nor "
+                        "cascade.fast_model is set: disabled")
+            c.warmup_enabled = False
 
         r = raw.get("reasoning_defaults", {})
         c.reasoning_chat_template_disable = set(r.get("chat_template_disable", []))

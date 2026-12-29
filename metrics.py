@@ -124,6 +124,39 @@ def _render_metrics(gw: Any) -> str:
             for reason in sorted(reasons):
                 lines.append(
                     f'bc250_gateway_cascade_escalations_total{{reason="{reason}"}} {reasons[reason]}')
+    # Post-wake warmup (opt-in): state, outcomes and last duration.
+    warmup = getattr(gw, "warmup", None)
+    if warmup is not None:
+        snap = warmup.snapshot()
+        st = snap["stats"]
+        lines.extend([
+            "# HELP bc250_gateway_warmup_enabled Whether post-wake warmup is enabled.",
+            "# TYPE bc250_gateway_warmup_enabled gauge",
+            f"bc250_gateway_warmup_enabled {1 if snap['enabled'] else 0}",
+            "# HELP bc250_gateway_warmup_state Current warmup state (1 for active state).",
+            "# TYPE bc250_gateway_warmup_state gauge",
+        ])
+        for state_name in ("idle", "in_progress", "done", "skipped", "cancelled", "error"):
+            lines.append(
+                f'bc250_gateway_warmup_state{{state="{state_name}"}} '
+                f"{1 if snap['state'] == state_name else 0}"
+            )
+        last = snap["last_duration_s"]
+        lines.extend([
+            "# HELP bc250_gateway_warmup_starts_total Post-wake warmup attempts started.",
+            "# TYPE bc250_gateway_warmup_starts_total counter",
+            f"bc250_gateway_warmup_starts_total {st['starts']}",
+            "# HELP bc250_gateway_warmup_runs_total Post-wake warmup outcomes.",
+            "# TYPE bc250_gateway_warmup_runs_total counter",
+            f'bc250_gateway_warmup_runs_total{{outcome="done"}} {st["done"]}',
+            f'bc250_gateway_warmup_runs_total{{outcome="skipped"}} {st["skipped"]}',
+            f'bc250_gateway_warmup_runs_total{{outcome="cancelled"}} {st["cancelled"]}',
+            f'bc250_gateway_warmup_runs_total{{outcome="error"}} {st["errors"]}',
+            ("# HELP bc250_gateway_warmup_last_duration_seconds Duration of the last "
+             "warmup in seconds (0 when none finished)."),
+            "# TYPE bc250_gateway_warmup_last_duration_seconds gauge",
+            f"bc250_gateway_warmup_last_duration_seconds {last if last is not None else 0.0}",
+        ])
     # Bottleneck series (ttft, upstream duration, queue wait/timeouts, wake
     # duration, model switches, per-model requests, backend errors, batch_*).
     lines.extend(telemetry.render_lines())
