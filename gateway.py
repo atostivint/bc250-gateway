@@ -263,6 +263,16 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         try:
             return await super().sleep_backend()
         finally:
+            # PowerMixin.sleep_backend() cancels the warmup when the shutdown
+            # claims the state machine; wait for that cancelled task to finish
+            # before closing the pool its HTTP call was using. A shutdown that
+            # was refused (warmup still in progress) leaves the warmup alone.
+            warmup = getattr(self, "warmup", None)
+            if warmup is not None and warmup.state != "in_progress":
+                try:
+                    await warmup.close()
+                except Exception as exc:  # noqa: BLE001 - close never blocks sleep
+                    LOG.debug("warmup close after sleep ignored: %s", exc)
             await self.recycle_upstream_client("sleep")
 
     def note_active_model(self, model: str | None, delta: int) -> None:

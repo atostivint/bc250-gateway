@@ -62,7 +62,7 @@ class FakeGW:
     async def check_low_admission(self):
         return True, 0, "opportunistic"
 
-    async def ensure_ready(self) -> bool:
+    async def ensure_ready(self, model: str | None = None) -> bool:
         return self.ready
 
     def note_request(self, priority: str) -> None:

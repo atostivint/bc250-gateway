@@ -484,17 +484,25 @@ timeout_s = 180.0
   idle clock. A failure, non-200 or timeout (`timeout_s`) is recorded as
   `error` and never affects the wake verdict (the caller still gets `200`).
 - **Preemption, no retry loop, no reverse swap.** As soon as a high-priority
-  request or any request for another model enters the proxy (or a Realtime
-  session starts), the warmup task is cancelled and its HTTP request dropped.
-  It is attempted once per wake, never retried; the only upstream call is a
-  completion against the warmup model (no unload, no slot-cache save/restore),
-  and a successful warmup is noted to the scheduler as the loaded model.
+  request or any request for another model enters the proxy (or a batch line is
+  replayed, or a Realtime session starts while a warmup is in flight), the
+  warmup task is cancelled and its HTTP request dropped. Enabling maintenance
+  or leaving `ready` for a shutdown (idle timeout, `POST /admin/sleep`, monitor
+  `ready -> asleep`) also cancels it before the upstream pool is recycled. It is
+  attempted once per wake, never retried; the only upstream call is a completion
+  against the warmup model (no unload, no slot-cache save/restore), and a
+  successful warmup is noted to the scheduler as the loaded model.
 - **Interactions.** The warmup bypasses the auto slot-cache entirely (it saves
-  or restores nothing). A wake from `/v1/realtime` or `/v1/realtime-lfm3` (or a
-  wake while a speech session is active) skips it so loading a chat model never
-  fights the speech server for VRAM. On the very first boot after a gateway
-  restart, `main()` sets `ready` directly when `/health` already answers: that
-  is not a `waking -> ready` transition, so no warmup is sent.
+  or restores nothing). Batch replay passes each line's model to
+  `ensure_ready(model)` and declares the line in `active_models`: a batch that
+  wakes the card for another model never starts the default warmup, and a line
+  arriving during a warmup cancels it immediately. A wake from `/v1/realtime`
+  or `/v1/realtime-lfm3` (or a wake while a speech session is active) is
+  explicitly non-warmable (`ensure_ready(warmup=False)`): the snapshot records
+  `skipped` / `speech_active` without creating a task, so loading a chat model
+  never fights the speech server for VRAM. On the very first boot after a
+  gateway restart, `main()` sets `ready` directly when `/health` already
+  answers: that is not a `waking -> ready` transition, so no warmup is sent.
 - **Observability.** `/admin/status` exposes `warmup`: `enabled`, `model`,
   `state` (`idle` | `in_progress` | `done` | `skipped` | `cancelled` |
   `error`), `timeout_s`, `last_reason`, `last_error`, `last_duration_s`,

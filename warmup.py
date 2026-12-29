@@ -108,17 +108,29 @@ class WarmupManager:
             return "other_request_active"
         return None
 
-    def maybe_start(self, gw: Any, wake_model: str | None = None) -> bool:
-        """Start the post-wake warmup if this wake is eligible; never raises."""
+    def maybe_start(self, gw: Any, wake_model: str | None = None, *,
+                    ineligible_reason: str | None = None) -> bool:
+        """Start the post-wake warmup if this wake is eligible; never raises.
+
+        ``ineligible_reason`` marks a wake that must never warm anything without
+        even creating a task (e.g. a Realtime/speech wake: ``speech_active``),
+        so the snapshot records a clean ``skipped`` instead of a task that had
+        to be cancelled on the next tick.
+        """
         if not self.enabled:
             return False
         if self.state == "in_progress":
+            if ineligible_reason is not None:
+                return self.cancel(ineligible_reason)
             return False
-        try:
-            skip = self._skip_reason(gw, wake_model)
-        except Exception as exc:  # noqa: BLE001 - warmup never breaks a wake
-            LOG.debug("warmup eligibility check failed: %s", exc)
-            skip = "check_failed"
+        if ineligible_reason is not None:
+            skip = ineligible_reason
+        else:
+            try:
+                skip = self._skip_reason(gw, wake_model)
+            except Exception as exc:  # noqa: BLE001 - warmup never breaks a wake
+                LOG.debug("warmup eligibility check failed: %s", exc)
+                skip = "check_failed"
         if skip is not None:
             self.state = "skipped"
             self.last_reason = skip

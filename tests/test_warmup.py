@@ -19,6 +19,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import gateway
+from batch_api import BatchManager
 from gateway import Config, Gateway
 from warmup import WARMUP_STATES, WarmupManager
 
@@ -649,6 +650,379 @@ async def test_admin_wake_with_model_skips_warmup_and_prewarms_that_model(
         assert snap["state"] == "skipped"
         assert snap["last_reason"] == "wake_targeted"
         assert snap["stats"]["starts"] == 0
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+# --------------------------------------------------------------------------- #
+# 5. review findings: batch path, maintenance/sleep, speech, guard
+# --------------------------------------------------------------------------- #
+def _batch_line(custom_id: str, model: str) -> dict[str, Any]:
+    return {
+        "custom_id": custom_id,
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {"model": model, "messages": [{"role": "user", "content": "x"}]},
+    }
+
+
+def _make_batch_manager(tmp_path: pathlib.Path, gw: Gateway,
+                        cfg: Config) -> BatchManager:
+    return BatchManager(tmp_path / "batch", gw, cfg,
+                        lambda request: object(), gateway.apply_reasoning_defaults)
+
+
+def _start_batch(manager: BatchManager, batch_id: str, items: list[dict[str, Any]]) -> None:
+    content = ("\n".join(json.dumps(item) for item in items) + "\n").encode("utf-8")
+    file_id = manager.create_file("in.jsonl", "batch", content)["id"]
+    now = int(time.time())
+    manager._save_batch(
+        batch_id,
+        {
+            "id": batch_id,
+            "object": "batch",
+            "status": "in_progress",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "input_file_id": file_id,
+            "output_file_id": None,
+            "error_file_id": None,
+            "created_at": now,
+            "in_progress_at": now,
+            "completed_at": None,
+            "request_counts": {"total": len(items), "completed": 0, "failed": 0},
+        },
+    )
+
+
+async def test_batch_wake_for_other_model_does_not_warm_default(
+        tmp_path: pathlib.Path) -> None:
+    """Finding 1: a batch waking for MODEL_B must never warm the default model."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A)
+    posts: list[dict[str, Any]] = []
+    active_at_post: list[dict[str | None, int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, request=request)
+        body = json.loads(request.content or b"{}")
+        posts.append(body)
+        if body.get("model") == MODEL_B:
+            active_at_post.append(dict(gw.active_models))
+        return httpx.Response(200, json=completion(body.get("model", "")), request=request)
+
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    gw.state = "asleep"
+    manager = _make_batch_manager(tmp_path, gw, gw.cfg)
+    _start_batch(manager, "batch_warm_b", [_batch_line("row1", MODEL_B)])
+    try:
+        await asyncio.wait_for(manager._run("batch_warm_b"), 5.0)
+        await asyncio.sleep(0.05)
+        meta = manager._load_batch("batch_warm_b")
+        assert meta is not None and meta["status"] == "completed"
+        assert meta["request_counts"] == {"total": 1, "completed": 1, "failed": 0}
+        assert [p["model"] for p in posts] == [MODEL_B]
+        assert all(p.get("max_tokens") != 1 for p in posts), "no warmup POST for MODEL_A"
+        assert active_at_post == [{MODEL_B: 1}]
+        snap = gw.warmup.snapshot()
+        assert snap["state"] == "skipped"
+        assert snap["last_reason"] == "wake_targeted"
+        assert snap["stats"]["starts"] == 0 and snap["stats"]["done"] == 0
+        assert gw.wakes == 1
+        assert gw.active_models == {}
+        assert gw.active_requests == 0
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_batch_line_cancels_running_warmup(tmp_path: pathlib.Path) -> None:
+    """Finding 1: a batch line arriving during a warmup preempts it immediately."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    warm_started = asyncio.Event()
+    warm_dropped = asyncio.Event()
+    posts: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, request=request)
+        body = json.loads(request.content or b"{}")
+        posts.append(body)
+        if body.get("model") == MODEL_A and body.get("max_tokens") == 1:
+            warm_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                warm_dropped.set()
+                raise
+            return httpx.Response(200, json=completion(MODEL_A), request=request)
+        return httpx.Response(200, json=completion(body.get("model", "")), request=request)
+
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    gw.state = "ready"
+    gw.ready_since = time.monotonic()
+    gw.last_real_request = gw.ready_since
+    manager = _make_batch_manager(tmp_path, gw, gw.cfg)
+    _start_batch(manager, "batch_cancel_warm", [_batch_line("r1", MODEL_B)])
+    try:
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(warm_started.wait(), 2.0)
+        assert gw.warmup.state == "in_progress"
+        await asyncio.wait_for(manager._run("batch_cancel_warm"), 5.0)
+        await asyncio.sleep(0.05)
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "other_model_request"
+        assert gw.warmup.stats["cancelled"] == 1
+        assert warm_dropped.is_set()
+        assert [p["model"] for p in posts] == [MODEL_A, MODEL_B]
+        assert gw.active_models == {}
+        assert gw.active_requests == 0
+        meta = manager._load_batch("batch_cancel_warm")
+        assert meta is not None and meta["status"] == "completed"
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_maintenance_cancels_inflight_warmup(tmp_path: pathlib.Path) -> None:
+    """Finding 2: enabling maintenance abandons a running warmup, no stray error."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    rec, started, dropped = slow_recorder()
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(started.wait(), 2.0)
+        gw.enable_maintenance("upgrade", 60.0)
+        assert gw.maintenance.enabled is True
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "maintenance"
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["cancelled"] == 1
+        await asyncio.sleep(0.05)
+        assert dropped.is_set()
+        await asyncio.sleep(0.05)
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["errors"] == 0
+        assert len(rec.requests) == 1
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_sleep_cancels_inflight_warmup_before_recycling_pool(
+        tmp_path: pathlib.Path) -> None:
+    """Finding 2: sleep abandons the warmup before the upstream pool is recycled."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0, idle_timeout=1.0, min_uptime=0.0,
+                 down_timeout=0.1, plug_off_grace=0.1, shutdown_enabled=True)
+    rec, started, dropped = slow_recorder()
+    old_client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    gw._client = old_client
+
+    async def never_healthy() -> bool:
+        return False
+
+    gw.healthy = never_healthy  # type: ignore[method-assign]
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic() - 3600.0
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(started.wait(), 2.0)
+        assert await gw.sleep_backend() is True
+        assert gw.state == "asleep"
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "sleep"
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["errors"] == 0
+        assert dropped.is_set()
+        assert old_client.is_closed
+        assert gw._client is not old_client
+        assert len(rec.requests) == 1
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_admin_sleep_endpoint_cancels_inflight_warmup(tmp_path: pathlib.Path) -> None:
+    """Finding 2: POST /admin/sleep takes the same sleep path and cancels the warmup."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0, idle_timeout=1.0, min_uptime=0.0,
+                 down_timeout=0.1, plug_off_grace=0.1, shutdown_enabled=True)
+    rec, started, dropped = slow_recorder()
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+
+    async def never_healthy() -> bool:
+        return False
+
+    gw.healthy = never_healthy  # type: ignore[method-assign]
+    gw.state = "ready"
+    gw.ready_since = time.monotonic() - 3600.0
+    gw.last_real_request = gw.ready_since
+    app = gateway.build_app(gw)
+    try:
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(started.wait(), 2.0)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway") as client:
+            response = await client.post("/admin/sleep")
+        assert response.status_code == 200, response.text
+        assert response.json()["warmup"]["state"] == "cancelled"
+        assert response.json()["warmup"]["last_reason"] == "sleep"
+        assert dropped.is_set()
+        assert gw.warmup.stats["errors"] == 0
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert len(rec.requests) == 1
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_speech_wake_is_skipped_without_creating_a_task(
+        tmp_path: pathlib.Path) -> None:
+    """Finding 3: a non-warmable wake records skipped and creates no task."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A)
+    rec = Recorder()
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    try:
+        await install_fake_wake(gw)
+        gw.state = "asleep"
+        assert await gw.ensure_ready(warmup=False) is True
+        await asyncio.sleep(0.05)
+        snap = gw.warmup.snapshot()
+        assert snap["state"] == "skipped"
+        assert snap["last_reason"] == "speech_active"
+        assert snap["last_error"] is None
+        assert snap["stats"] == {"starts": 0, "done": 0, "skipped": 1,
+                                 "cancelled": 0, "errors": 0}
+        assert gw.warmup._task is None
+        assert rec.requests == []
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+def test_speech_realtime_wake_skips_without_warmup_task(tmp_path: pathlib.Path,
+                                                        monkeypatch: Any) -> None:
+    """Finding 3: the Realtime route itself passes warmup=False to the wake."""
+    import pytest
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    cfg = make_cfg(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                   speech_url="ws://127.0.0.1:1")
+    gw = Gateway(cfg)
+
+    async def fake_wake() -> bool:
+        gw.last_wake_at = time.monotonic()
+        return True
+
+    async def fake_wait_for_speech(_gw: Any, _url: str, _timeout: float) -> bool:
+        return False
+
+    gw._wake_sequence = fake_wake  # type: ignore[method-assign]
+    gw.state = "asleep"
+    monkeypatch.setattr("speech._wait_for_speech", fake_wait_for_speech)
+    app = gateway.build_app(gw)
+    with TestClient(app) as client:
+        with (pytest.raises(WebSocketDisconnect) as caught,
+              client.websocket_connect("/v1/realtime") as ws):
+            ws.receive_text()
+        assert caught.value.code == 1013
+    snap = gw.warmup.snapshot()
+    assert snap["state"] == "skipped"
+    assert snap["last_reason"] == "speech_active"
+    assert snap["stats"]["starts"] == 0
+    assert snap["stats"]["cancelled"] == 0
+    assert snap["stats"]["errors"] == 0
+    assert gw.warmup._task is None
+    asyncio.run(gw._client.aclose())
+
+
+async def test_high_priority_proxy_request_cancels_running_warmup(
+        tmp_path: pathlib.Path) -> None:
+    """Finding 4(d): a real high-priority HTTP request preempts the warmup."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    warm_started = asyncio.Event()
+    warm_dropped = asyncio.Event()
+    warm_posts: list[dict[str, Any]] = []
+    user_posts: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"}, request=request)
+        body = json.loads(request.content or b"{}")
+        if body.get("max_tokens") == 1:
+            warm_posts.append(body)
+            warm_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                warm_dropped.set()
+                raise
+            return httpx.Response(200, json=completion(MODEL_A), request=request)
+        user_posts.append(body)
+        return httpx.Response(200, json=completion(MODEL_A), request=request)
+
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    gw.state = "asleep"
+    app = gateway.build_app(gw)
+    try:
+        assert await gw.ensure_ready() is True
+        await asyncio.wait_for(warm_started.wait(), 2.0)
+        assert gw.warmup.state == "in_progress"
+        started = time.monotonic()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gateway") as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": MODEL_A, "messages": [{"role": "user", "content": "hi"}]},
+            )
+        elapsed = time.monotonic() - started
+        assert response.status_code == 200, response.text
+        assert elapsed < 2.0, "the high-priority request is not held behind the warmup"
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "high_priority_request"
+        assert [b["model"] for b in user_posts] == [MODEL_A]
+        assert len(warm_posts) == 1
+        await asyncio.sleep(0.05)
+        assert warm_dropped.is_set()
+        assert gw.active_models == {}
+        assert gw.active_requests == 0
+    finally:
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_maybe_start_does_not_launch_twice_while_in_progress(
+        tmp_path: pathlib.Path) -> None:
+    """Finding 4(e): an in-progress warmup is never started a second time."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    rec, started, _dropped = slow_recorder()
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(started.wait(), 2.0)
+        task = gw.warmup._task
+        assert task is not None
+        assert gw.warmup.maybe_start(gw) is False
+        assert gw.warmup.maybe_start(gw, wake_model=MODEL_B) is False
+        assert gw.warmup.state == "in_progress"
+        assert gw.warmup.stats["starts"] == 1
+        await asyncio.sleep(0.05)
+        assert len(rec.requests) == 1
+        assert gw.warmup._task is task
     finally:
         await gw.warmup.close()
         await gw._client.aclose()

@@ -248,11 +248,30 @@ class BatchWorkerMixin:
     async def _replay_item(self, item: dict[str, Any], admitted: bool) -> dict[str, Any]:
         status_code = 500
         body: dict[str, Any] = {"error": {"message": "batch deadline exceeded"}}
+        model = self._model_of(item)
         if admitted:
-            if not await self.gw.ensure_ready():
+            # Le modele de la ligne est passe au reveil, comme tout appelant :
+            # un lot qui reveille la carte pour MODEL_B ne doit pas declencher
+            # le warmup du modele par defaut, et le warmup ne doit pas poster
+            # en parallele de la premiere ligne du lot.
+            if not await self.gw.ensure_ready(model or None):
                 body = {"error": {"message": "backend unavailable"}}
             else:
+                warmup = getattr(self.gw, "warmup", None)
+                if warmup is not None:
+                    try:
+                        warmup.on_request(model, "low")
+                    except Exception as exc:  # noqa: BLE001 - fail-open by contract
+                        LOG.debug("batch warmup preemption ignored: %s", exc)
                 leased = self._enter_active()
+                note_model = getattr(self.gw, "note_active_model", None)
+                tracked = False
+                if callable(note_model):
+                    try:
+                        note_model(model, 1)
+                        tracked = True
+                    except Exception as exc:  # noqa: BLE001 - diagnostic only
+                        LOG.debug("batch active-model note ignored: %s", exc)
                 try:
                     # Le serveur de parole est arrete ici, hors session ouverte
                     # (voir _release_speech) : le modele de la ligne doit tenir
@@ -265,6 +284,11 @@ class BatchWorkerMixin:
                     status_code = 502
                     body = {"error": {"message": str(exc)[:500]}}
                 finally:
+                    if tracked and callable(note_model):
+                        try:
+                            note_model(model, -1)
+                        except Exception as exc:  # noqa: BLE001 - diagnostic only
+                            LOG.debug("batch active-model release ignored: %s", exc)
                     if leased:
                         self._exit_active()
                     self.gw.note_request("low")

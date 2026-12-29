@@ -445,7 +445,7 @@ def test_realtime_cold_start_failure_1013_releases_the_slot(tmp_path) -> None:
     # start check; without one it closes with 1012 before reserving a slot.
     gw.cfg.speech_url = "ws://127.0.0.1:1"
 
-    async def no_wake() -> bool:
+    async def no_wake(*_args: object, **_kwargs: object) -> bool:
         return False
 
     gw.ensure_ready = no_wake  # type: ignore[assignment]
@@ -464,7 +464,7 @@ def test_lfm3_cold_start_failure_1013_releases_the_slot(tmp_path) -> None:
     gw.cfg.lfm3_realtime_url = "ws://127.0.0.1:1"
     gw.cfg.lfm3_realtime_model = MODEL
 
-    async def no_wake() -> bool:
+    async def no_wake(*_args: object, **_kwargs: object) -> bool:
         return False
 
     gw.ensure_ready = no_wake  # type: ignore[assignment]
@@ -503,7 +503,7 @@ class _WorkerGateway:
         self.ready = ready
         self.errors: list[tuple[str, str]] = []
 
-    async def ensure_ready(self) -> bool:
+    async def ensure_ready(self, model: str | None = None) -> bool:
         return self.ready
 
     def note_request(self, priority: str) -> None:
