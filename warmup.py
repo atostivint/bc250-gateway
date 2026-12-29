@@ -73,6 +73,11 @@ class WarmupManager:
         self.last_duration_s: float | None = None
         self.last_finished_at: float | None = None
         self._task: asyncio.Task | None = None
+        # Every task created and not finished yet, cancelled ones included: a
+        # task cancelled at tick N only unwinds its HTTP call at tick N+1, so
+        # callers about to close the shared upstream pool must wait for this
+        # set to drain, not just for `state != "in_progress"`.
+        self._pending: set[asyncio.Task[Any]] = set()
         self._gen = 0
         self._started = 0.0
         self.stats: dict[str, int] = {
@@ -123,6 +128,10 @@ class WarmupManager:
             if ineligible_reason is not None:
                 return self.cancel(ineligible_reason)
             return False
+        if any(not task.done() for task in self._pending):
+            # A previous (cancelled) warmup is still unwinding its HTTP call:
+            # never stack a second task on top of it.
+            return False
         if ineligible_reason is not None:
             skip = ineligible_reason
         else:
@@ -159,9 +168,17 @@ class WarmupManager:
         self.last_finished_at = None
         self._started = self._mono()
         self.stats["starts"] += 1
-        self._task = loop.create_task(self._run(gw, gen))
+        task = loop.create_task(self._run(gw, gen))
+        self._task = task
+        self._pending.add(task)
+        task.add_done_callback(self._on_task_done)
         LOG.info("warmup started model=%s timeout=%.0fs", self._model, self.timeout_s)
         return True
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._pending.discard(task)
+        if self._task is task:
+            self._task = None
 
     # -- cancellation -------------------------------------------------------- #
     def on_request(self, model: str | None, priority: str = "high") -> bool:
@@ -260,23 +277,35 @@ class WarmupManager:
             return 0.0
 
     def _record(self, state: str, *, reason: str = "", error: str = "") -> None:
+        # The task reference is kept until the task is really done (see
+        # _on_task_done): recording a state is not proof its HTTP call has
+        # finished unwinding.
         self.state = state
         self.last_reason = reason
         self.last_error = error
         self.last_duration_s = round(max(0.0, self._mono() - self._started), 3)
         self.last_finished_at = self._now_wall()
-        self._task = None
 
     # -- shutdown / observability -------------------------------------------- #
-    async def close(self) -> None:
-        """Abandon an in-flight warmup and wait for its task; never raises."""
-        task = self._task
+    async def close(self, reason: str = "shutdown") -> None:
+        """Cancel an in-flight warmup (``reason``) and wait for its task to end.
+
+        Waits for every task still tracked in ``_pending``, cancelled ones
+        included, so a caller can safely close the upstream client the warmup
+        was using. Never raises.
+        """
         if self.state == "in_progress":
-            self.cancel("shutdown")
-        if task is not None and not task.done():
+            self.cancel(reason)
+        pending = [task for task in self._pending if not task.done()]
+        if self._task is not None and self._task.done():
+            self._task = None
+        if pending:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        self._task = None
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                if self._task is task:
+                    self._task = None
+                self._pending.discard(task)
 
     def snapshot(self) -> dict[str, Any]:
         """Small JSON-safe view for /admin/status."""

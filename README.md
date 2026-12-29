@@ -488,7 +488,9 @@ timeout_s = 180.0
   replayed, or a Realtime session starts while a warmup is in flight), the
   warmup task is cancelled and its HTTP request dropped. Enabling maintenance
   or leaving `ready` for a shutdown (idle timeout, `POST /admin/sleep`, monitor
-  `ready -> asleep`) also cancels it before the upstream pool is recycled. It is
+  `ready -> asleep`) also cancels it before the upstream pool is recycled; the
+  gateway waits for the cancelled task to really finish unwinding its HTTP call
+  before dropping the pool (sleep, backend error and shutdown alike). It is
   attempted once per wake, never retried; the only upstream call is a completion
   against the warmup model (no unload, no slot-cache save/restore), and a
   successful warmup is noted to the scheduler as the loaded model.

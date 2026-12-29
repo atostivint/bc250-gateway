@@ -11,6 +11,7 @@ import json
 import pathlib
 import sys
 import time
+import types
 from typing import Any
 
 import httpx
@@ -407,6 +408,50 @@ def slow_recorder() -> tuple[Recorder, asyncio.Event, asyncio.Event]:
         return httpx.Response(200, json={"choices": []}, request=request)
 
     return Recorder(handler), started, dropped
+
+
+class GatedWarmup:
+    """Warmup handler whose cancellation only completes when `release` is set.
+
+    Lets a test observe whether the caller really waited for the cancelled task
+    to unwind (it cannot finish by accident through unrelated sleeps), and in
+    which order the pool close happened relative to the task's real end.
+    """
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled_seen = asyncio.Event()
+        self.release = asyncio.Event()
+        self.dropped = asyncio.Event()
+        self.order: list[str] = []
+        self.requests: list[dict[str, Any]] = []
+
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(json.loads(request.content or b"{}"))
+        self.started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.order.append("cancelled_seen")
+            self.cancelled_seen.set()
+            await self.release.wait()
+            self.order.append("dropped")
+            self.dropped.set()
+            raise
+        return httpx.Response(200, json={"choices": []}, request=request)
+
+
+class TrackingClient(httpx.AsyncClient):
+    """AsyncClient recording whether the warmup had really dropped at aclose()."""
+
+    def __init__(self, *args: Any, gated: GatedWarmup, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._gated = gated
+
+    async def aclose(self) -> None:
+        self._gated.order.append(
+            "aclose_after_drop" if self._gated.dropped.is_set() else "aclose_before_drop")
+        await super().aclose()
 
 
 async def test_other_model_request_cancels_warmup(tmp_path: pathlib.Path) -> None:
@@ -817,12 +862,12 @@ async def test_maintenance_cancels_inflight_warmup(tmp_path: pathlib.Path) -> No
 
 async def test_sleep_cancels_inflight_warmup_before_recycling_pool(
         tmp_path: pathlib.Path) -> None:
-    """Finding 2: sleep abandons the warmup before the upstream pool is recycled."""
+    """Sleep waits for the cancelled warmup task to really end before recycling."""
     gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
                  warmup_timeout_s=30.0, idle_timeout=1.0, min_uptime=0.0,
                  down_timeout=0.1, plug_off_grace=0.1, shutdown_enabled=True)
-    rec, started, dropped = slow_recorder()
-    old_client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    gated = GatedWarmup()
+    old_client = TrackingClient(transport=httpx.MockTransport(gated.handler), gated=gated)
     gw._client = old_client
 
     async def never_healthy() -> bool:
@@ -834,18 +879,176 @@ async def test_sleep_cancels_inflight_warmup_before_recycling_pool(
         gw.ready_since = time.monotonic() - 3600.0
         gw.last_real_request = gw.ready_since
         assert gw.warmup.maybe_start(gw) is True
-        await asyncio.wait_for(started.wait(), 2.0)
-        assert await gw.sleep_backend() is True
+        await asyncio.wait_for(gated.started.wait(), 2.0)
+        sleep_task = asyncio.create_task(gw.sleep_backend())
+        await asyncio.wait_for(gated.cancelled_seen.wait(), 2.0)
+        await asyncio.sleep(0.05)
+        # The sleep sequence is over its own awaits, yet the pool must still be
+        # open: the cancelled task has not finished unwinding.
+        assert not sleep_task.done(), "sleep returned before the warmup task ended"
+        assert gated.order == ["cancelled_seen"], gated.order
+        assert not any(entry.startswith("aclose") for entry in gated.order)
+        gated.release.set()
+        assert await asyncio.wait_for(sleep_task, 2.0) is True
+        assert gated.order == ["cancelled_seen", "dropped", "aclose_after_drop"], gated.order
         assert gw.state == "asleep"
         assert gw.warmup.state == "cancelled"
         assert gw.warmup.last_reason == "sleep"
         assert gw.warmup.snapshot()["last_error"] is None
         assert gw.warmup.stats["errors"] == 0
-        assert dropped.is_set()
+        assert gated.dropped.is_set()
         assert old_client.is_closed
         assert gw._client is not old_client
-        assert len(rec.requests) == 1
+        assert len(gated.requests) == 1
     finally:
+        gated.release.set()
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_note_backend_error_cancels_warmup_and_waits_before_recycling(
+        tmp_path: pathlib.Path) -> None:
+    """note_backend_error -> asleep waits for the cancelled warmup before recycle."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    gated = GatedWarmup()
+    old_client = TrackingClient(transport=httpx.MockTransport(gated.handler), gated=gated)
+    gw._client = old_client
+
+    async def never_healthy() -> bool:
+        return False
+
+    gw.healthy = never_healthy  # type: ignore[method-assign]
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(gated.started.wait(), 2.0)
+        error_task = asyncio.create_task(
+            gw.note_backend_error(RuntimeError("boom"), "proxy"))
+        await asyncio.wait_for(gated.cancelled_seen.wait(), 2.0)
+        await asyncio.sleep(0.05)
+        assert not error_task.done(), "pool recycled while warmup task still unwinding"
+        assert gated.order == ["cancelled_seen"], gated.order
+        assert gw.state == "asleep"
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "sleep"
+        gated.release.set()
+        await asyncio.wait_for(error_task, 2.0)
+        assert gated.order == ["cancelled_seen", "dropped", "aclose_after_drop"], gated.order
+        assert old_client.is_closed
+        assert gw._client is not old_client
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["errors"] == 0
+        assert len(gated.requests) == 1
+    finally:
+        gated.release.set()
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_note_backend_error_with_live_backend_cancels_warmup_and_waits(
+        tmp_path: pathlib.Path) -> None:
+    """If the node still answers, the pool is still dropped: warmup is cancelled first."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    gated = GatedWarmup()
+    old_client = TrackingClient(transport=httpx.MockTransport(gated.handler), gated=gated)
+    gw._client = old_client
+
+    async def always_healthy() -> bool:
+        return True
+
+    gw.healthy = always_healthy  # type: ignore[method-assign]
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(gated.started.wait(), 2.0)
+        error_task = asyncio.create_task(
+            gw.note_backend_error(RuntimeError("boom"), "proxy"))
+        await asyncio.wait_for(gated.cancelled_seen.wait(), 2.0)
+        await asyncio.sleep(0.05)
+        assert not error_task.done()
+        assert gated.order == ["cancelled_seen"], gated.order
+        assert gw.state == "ready"
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.last_reason == "backend_error"
+        gated.release.set()
+        await asyncio.wait_for(error_task, 2.0)
+        assert gated.order == ["cancelled_seen", "dropped", "aclose_after_drop"], gated.order
+        assert old_client.is_closed
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["errors"] == 0
+        assert len(gated.requests) == 1
+    finally:
+        gated.release.set()
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_shutdown_app_waits_for_cancelled_warmup_before_recycling(
+        tmp_path: pathlib.Path) -> None:
+    """_shutdown_app closes the warmup task before recycling the upstream pool."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    gated = GatedWarmup()
+    old_client = TrackingClient(transport=httpx.MockTransport(gated.handler), gated=gated)
+    gw._client = old_client
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(gated.started.wait(), 2.0)
+        app = types.SimpleNamespace(state=types.SimpleNamespace())
+        shutdown = asyncio.create_task(gateway._shutdown_app(app, gw))
+        await asyncio.wait_for(gated.cancelled_seen.wait(), 2.0)
+        await asyncio.sleep(0.05)
+        assert not shutdown.done(), "shutdown recycled the pool before the warmup ended"
+        assert gated.order == ["cancelled_seen"], gated.order
+        assert gw.warmup.last_reason == "shutdown"
+        gated.release.set()
+        await asyncio.wait_for(shutdown, 2.0)
+        assert gated.order == ["cancelled_seen", "dropped", "aclose_after_drop"], gated.order
+        assert old_client.is_closed
+        assert gw.warmup.snapshot()["last_error"] is None
+        assert gw.warmup.stats["errors"] == 0
+        assert len(gated.requests) == 1
+    finally:
+        gated.release.set()
+        await gw.warmup.close()
+        await gw._client.aclose()
+
+
+async def test_maybe_start_does_not_relaunch_while_cancelled_task_unwinds(
+        tmp_path: pathlib.Path) -> None:
+    """A warmup cancelled but still unwinding blocks a second launch."""
+    gw = make_gw(tmp_path, warmup_enabled=True, warmup_model=MODEL_A,
+                 warmup_timeout_s=30.0)
+    gated = GatedWarmup()
+    gw._client = httpx.AsyncClient(transport=httpx.MockTransport(gated.handler))
+    try:
+        gw.state = "ready"
+        gw.ready_since = time.monotonic()
+        gw.last_real_request = gw.ready_since
+        assert gw.warmup.maybe_start(gw) is True
+        await asyncio.wait_for(gated.started.wait(), 2.0)
+        assert gw.warmup.on_request(MODEL_B, "low") is True
+        await asyncio.wait_for(gated.cancelled_seen.wait(), 2.0)
+        assert gw.warmup.state == "cancelled"
+        assert gw.warmup.maybe_start(gw) is False
+        assert gw.warmup.stats["starts"] == 1
+        assert len(gated.requests) == 1
+        gated.release.set()
+        await asyncio.wait_for(gw.warmup.close(), 2.0)
+        assert gated.dropped.is_set()
+        assert gw.warmup._task is None
+        assert len(gated.requests) == 1
+    finally:
+        gated.release.set()
         await gw.warmup.close()
         await gw._client.aclose()
 

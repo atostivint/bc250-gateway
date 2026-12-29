@@ -256,6 +256,16 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         try:
             await super().note_backend_error(exc, where)
         finally:
+            # PowerMixin may have cancelled the warmup (state asleep); if the
+            # node still answers, the warmup shares the pool about to be
+            # dropped, so cancel it too. Either way, wait until its task has
+            # really ended before closing the client under it.
+            warmup = getattr(self, "warmup", None)
+            if warmup is not None:
+                try:
+                    await warmup.close("backend_error")
+                except Exception as close_exc:  # noqa: BLE001 - close never blocks the recycle
+                    LOG.debug("warmup close after backend error ignored: %s", close_exc)
             await self.recycle_upstream_client(f"backend error in {where}")
 
     async def sleep_backend(self) -> bool:
@@ -264,13 +274,14 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
             return await super().sleep_backend()
         finally:
             # PowerMixin.sleep_backend() cancels the warmup when the shutdown
-            # claims the state machine; wait for that cancelled task to finish
-            # before closing the pool its HTTP call was using. A shutdown that
-            # was refused (warmup still in progress) leaves the warmup alone.
+            # claims the state machine. The pool is recycled unconditionally on
+            # the way out, so wait for the cancelled task to finish unwinding
+            # its HTTP call first (and cancel one still running if the shutdown
+            # was refused for another reason).
             warmup = getattr(self, "warmup", None)
-            if warmup is not None and warmup.state != "in_progress":
+            if warmup is not None:
                 try:
-                    await warmup.close()
+                    await warmup.close("sleep")
                 except Exception as exc:  # noqa: BLE001 - close never blocks sleep
                     LOG.debug("warmup close after sleep ignored: %s", exc)
             await self.recycle_upstream_client("sleep")
