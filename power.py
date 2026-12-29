@@ -210,8 +210,13 @@ class PowerMixin:
             interval = min(interval * 2, self.cfg.poll_interval)
         return False
 
-    async def ensure_ready(self) -> bool:
-        """Wake the backend if needed. Single flight: concurrent callers share one wake."""
+    async def ensure_ready(self, model: str | None = None) -> bool:
+        """Wake the backend if needed. Single flight: concurrent callers share one wake.
+
+        ``model`` is the model the caller is about to use when it knows it. A
+        wake claimed by a targeted caller never starts the post-wake warmup:
+        that request loads its own model.
+        """
         if self.state == "ready":
             return True
         async with self._lock:
@@ -234,6 +239,15 @@ class PowerMixin:
                 LOG.info("backend ready (cold start %.1fs)", self.last_wake_duration_s)
                 if self.cfg.post_wake_check_command:
                     asyncio.create_task(self._run_post_wake_check())
+                # Warmup (opt-in, [warmup]): right after waking -> ready, in the
+                # background. maybe_start() never awaits and never raises, so the
+                # wake verdict and the caller are never held up by it.
+                warmup = getattr(self, "warmup", None)
+                if warmup is not None:
+                    try:
+                        warmup.maybe_start(self, wake_model=model)
+                    except Exception as exc:  # noqa: BLE001 - warmup never fails a wake
+                        LOG.warning("warmup start failed: %s", exc)
             else:
                 self.state = "asleep"
             return ok

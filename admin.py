@@ -68,6 +68,7 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
         "queue": gw.sched.snapshot(),
         "slot_cache": gw.slot_cache.snapshot(),
         "cascade": gw.cascade.snapshot(),
+        "warmup": gw.warmup.snapshot(),
         "off_peak": off_peak,
         "off_peak_source": off_peak_source,
         "off_peak_override": gw.off_peak_override,
@@ -113,7 +114,12 @@ def install_admin(app: FastAPI, gw: Gateway,
             except Exception:
                 pass
 
-        ok = await gw.ensure_ready()
+        # A targeted admin wake (?model= or {"model": ...}) names its model:
+        # the post-wake warmup stands down because this endpoint prewarms it,
+        # and an already-running warmup is preempted by this explicit request.
+        if model:
+            gw.warmup.on_request(model, "high")
+        ok = await gw.ensure_ready(model or None)
         resp = {**await status_payload(gw), "ok": ok}
         if model:
             if not ok:

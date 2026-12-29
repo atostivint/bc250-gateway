@@ -247,6 +247,11 @@ def install_realtime(app: FastAPI, gw: Gateway,
                     await websocket.close(code=1013, reason="backend unavailable")
                     return
 
+            # A live speech session preempts an in-flight post-wake warmup:
+            # loading a chat model now would fight the speech server for VRAM.
+            warmup = getattr(gw, "warmup", None)
+            if warmup is not None:
+                warmup.on_request(None, "high")
             await gw.ensure_speech_started()
             gw.note_request("high")
             if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
@@ -549,6 +554,11 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
             if not await gw.ensure_ready():
                 await websocket.close(code=1013, reason="backend unavailable")
                 return
+
+        # A live realtime session preempts an in-flight post-wake warmup.
+        warmup = getattr(gw, "warmup", None)
+        if warmup is not None:
+            warmup.on_request(None, "high")
 
         # Never start an LFM3 session over an idle Conduit speech server;
         # stop_speech_if_running refuses while a phone call is active.

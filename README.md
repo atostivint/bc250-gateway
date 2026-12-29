@@ -61,6 +61,12 @@ queue), `batch_api.py` (OpenAI batch endpoints) and `metrics.py` (Prometheus).
   heavy model before admission (or refused as unknown when disabled).
   Fail-open everywhere. Disabled by default. See
   [`docs/cascade-routing.md`](docs/cascade-routing.md).
+- **Post-wake warmup (opt-in, `[warmup]`)**: right after the card transitions
+  `waking -> ready` with no targeted request, one background completion
+  (`max_tokens: 1`) asks llama-swap to load the daily-driver model while the
+  node is otherwise idle, hiding the 10-25 s GGUF load on the M.2 link behind
+  the boot. Never takes a queue slot, never delays a caller, abandoned as soon
+  as another request arrives, never retried. Disabled by default.
 - **Three-stage sleep**: graceful shutdown command → wait until the host stops
   answering `/health` → wait `plug_off_grace` seconds (90 by default) → *then*
   the power-off command. Cutting the 12 V on a live OS is a cold yank on its
@@ -149,6 +155,8 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[slot_cache] restore_timeout_s` / `save_timeout_s` / `load_timeout_s` | hard bounds for `POST restore` (default `8`), the background `POST save` (default `60`) and the warmup `GET` that triggers llama-swap's model load (default `180`; `0` skips the warmup). `flush_timeout_s` bounds a save flushed right before a model swap (default `10`) |
 | `[slot_cache] max_files` / `max_bytes` | disk quota for `gw-*.bin` files (default `4` / `1500000000`): LRU eviction, never the just-saved file unless it alone exceeds the byte cap |
 | `[slot_cache] state_file` / `slot` / `url_template` / `evict_command` / `cold_after_idle_s` / `estimated_bytes_per_token` | remote index file (default next to `models_cache`), target slot (`0`), slot endpoint template (`{backend_url}/upstream/{model}/slots/{slot}`), optional argv run to physically delete an evicted file in remote mode, idle age treated as unloaded (default `55`, align with llama-swap `unloadTimeout`), size estimate when `n_written` is missing |
+| `[warmup] enabled` / `model` | **opt-in** post-wake warmup of a model (default `false`): one background `max_tokens: 1` completion right after `waking -> ready` when no user request targets another model. `model` empty falls back to `cascade.fast_model` (the resident daily-driver pack, Nemotron-E4B by default). Never blocks a wake or a request, never uses a queue slot. See *Post-wake warmup* below |
+| `[warmup] timeout_s` | hard bound on the background warmup `POST /v1/chat/completions` (default `180`, minimum `1`); a timeout records `error` and is not retried until the next wake |
 | `[speech] start_command` / `stop_command` | optional commands to start speech-to-speech on `/v1/realtime` and stop it on idle or before large models (`stop_for_models`) |
 | `[realtime_lfm3] base_url` / `model` | optional dedicated Realtime WebSocket on `/v1/realtime-lfm3`; `clients = [...]` also routes those client names on `/v1/realtime` to LFM3 without an URL change — leaves the Conduit bridge for everyone else |
 | `[wake] post_wake_check_command` | non-blocking check after wake (populates `post_wake_warning` / `bc250_gateway_uma_warning`) |
@@ -444,6 +452,58 @@ min_avg_logprob = -0.75
   heavy swap avoided for the burst. Full protocol, continuous-batching bench
   (`-np 2/4/6`) and limits: [`docs/cascade-routing.md`](docs/cascade-routing.md).
 
+### Post-wake warmup (opt-in)
+
+llama-swap starts empty and loads a model lazily on the first request. On the
+BC-250's M.2 PCIe 2.0 x2 link (~1 GB/s) that first load costs 10-25 s on top of
+the wake itself. Enabled, the gateway hides it behind the boot:
+
+```toml
+[warmup]
+enabled = true
+model = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL"   # empty = cascade.fast_model
+timeout_s = 180.0
+```
+
+- **Trigger.** Right after `ensure_ready()` moves the state machine from
+  `waking` to `ready`, a background task sends one minimal
+  `POST {backend_url}/v1/chat/completions` (`max_tokens: 1`, `stream: false`)
+  for the warmup model. Disabled by default: with `enabled = false` (or no
+  model resolvable) nothing is ever sent.
+- **Which model.** `[warmup] model` when set; otherwise `cascade.fast_model`,
+  the resident daily-driver pack (Nemotron-E4B by default). This repository has
+  no separate `default_model` setting; cascade's fast pack is the equivalent
+  already configured.
+- **Only on an untargeted wake.** A wake claimed by a request that names a
+  model (chat request, `POST /admin/wake?model=`, streamed request) never starts
+  the warmup: that caller loads its own model. A wake from `/v1/models` or
+  `POST /admin/wake` without a model is eligible, unless another model is
+  already active or queued, speech is running, or maintenance is on.
+- **Never in the way.** The warmup holds its own HTTP call: it takes no
+  admission ticket, does not increment `active_requests` and does not move the
+  idle clock. A failure, non-200 or timeout (`timeout_s`) is recorded as
+  `error` and never affects the wake verdict (the caller still gets `200`).
+- **Preemption, no retry loop, no reverse swap.** As soon as a high-priority
+  request or any request for another model enters the proxy (or a Realtime
+  session starts), the warmup task is cancelled and its HTTP request dropped.
+  It is attempted once per wake, never retried; the only upstream call is a
+  completion against the warmup model (no unload, no slot-cache save/restore),
+  and a successful warmup is noted to the scheduler as the loaded model.
+- **Interactions.** The warmup bypasses the auto slot-cache entirely (it saves
+  or restores nothing). A wake from `/v1/realtime` or `/v1/realtime-lfm3` (or a
+  wake while a speech session is active) skips it so loading a chat model never
+  fights the speech server for VRAM. On the very first boot after a gateway
+  restart, `main()` sets `ready` directly when `/health` already answers: that
+  is not a `waking -> ready` transition, so no warmup is sent.
+- **Observability.** `/admin/status` exposes `warmup`: `enabled`, `model`,
+  `state` (`idle` | `in_progress` | `done` | `skipped` | `cancelled` |
+  `error`), `timeout_s`, `last_reason`, `last_error`, `last_duration_s`,
+  `last_finished_at`, `stats` (`starts`, `done`, `skipped`, `cancelled`,
+  `errors`) and `elapsed_s` while in progress. `/metrics` exposes
+  `bc250_gateway_warmup_enabled`, `bc250_gateway_warmup_state{state=...}`,
+  `bc250_gateway_warmup_starts_total`, `bc250_gateway_warmup_runs_total{outcome=...}`
+  and `bc250_gateway_warmup_last_duration_seconds`.
+
 ## Endpoints
 
 | Path | Purpose |
@@ -452,7 +512,7 @@ min_avg_logprob = -0.75
 | `GET /v1/models` | served live when awake, from cache when asleep |
 | `GET /health` | gateway liveness (not the backend's) |
 | `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, `bc250_gateway_active_speech_sessions`, `bc250_gateway_speech_running`, UMA check) |
-| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision, `slot_cache` snapshot |
+| `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision, `slot_cache`, `cascade` and `warmup` snapshots |
 | `POST /admin/wake` / `POST /admin/sleep` | manual control. `POST /admin/wake?model=<id>` also prewarms the model, in the background by default; add `wait=1` (or `{"wait": true}` in the body) to wait for it. The `prewarm` field then reads `started`, `done`, `failed`, `skipped` (already loaded) or `unknown_model` |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
 | `POST /admin/maintenance` | pause all inference for a bounded window; `{"enabled": false}` releases it early (see Maintenance mode) |
@@ -506,6 +566,12 @@ A private image needs a `docker-registry` pull secret in the namespace.
   throughput on the compute-bound E4B while hitting the edge temperature
   threshold (up to 91 °C vs 88 °C target): see `docs/cascade-routing.md` for
   measured vs estimated and for the thermal limits.
+- **Post-wake warmup is best-effort and opt-in.** It fires once per untargeted
+  `waking -> ready` wake and is abandoned on the first high-priority request or
+  request for another model, but cancelling the gateway's HTTP call does not
+  unload a model llama-swap has already begun loading: that user request then
+  pays the normal swap. A warmup timeout/error is recorded in `/admin/status`
+  and never fails the wake; nothing is retried until the next wake.
 - **Anything that must always be available cannot live here** — including
   embeddings called on every turn: a sleeping box yields an empty answer, not an
   error.
