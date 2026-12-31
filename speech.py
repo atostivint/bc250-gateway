@@ -65,15 +65,18 @@ class SpeechMixin:
         )
 
     async def preempt_background_for_speech(self) -> bool:
-        """Unload llama-swap models held by low-priority work for a call.
+        """Preempt models held by low-priority work for a call.
 
-        llama-swap's POST /api/models/unload stops the resident llama-server at
-        once (its in-flight low generations end with HTTP 503 "server is
-        shutting down"), so the call does not wait up to ~260 s for a
-        background generation before its TTS model can take the card. Skipped
-        while any high-priority request is running or waiting: a live call
-        preempts background work, never an interactive request. Fail-open: a
-        refused or failed unload falls back to the normal swap wait.
+        llama-swap's POST /api/models/pause unloads every model and refuses
+        inference while paused, so in-flight low generations end with HTTP 503
+        and are never re-queued. A bare unload was not enough: llama-swap
+        restarted the chat model for a request that was still waiting, which
+        kept the call's TTS model out. Resume right after (the call's own TTS
+        load then finds an empty card; low work stays refused at the gateway
+        for the whole Realtime session). Skipped while any high-priority
+        request is running or waiting: a live call preempts background work,
+        never an interactive request. Fail-open: a refused or failed pause
+        falls back to the normal swap wait.
         """
         sched = getattr(self, "sched", None)
         if sched is None or not getattr(sched, "enabled", False):
@@ -88,15 +91,37 @@ class SpeechMixin:
         if not base:
             return False
         try:
-            r = await self._client.post(base + "/api/models/unload", timeout=5.0)
-            if 200 <= r.status_code < 300:
-                LOG.info("speech session: llama-swap models unloaded for the call")
-                return True
-            LOG.debug("speech preempt unload answered %s", r.status_code)
-            return False
+            r = await self._client.post(base + "/api/models/pause", timeout=5.0)
         except Exception as exc:  # noqa: BLE001 - fail-open
-            LOG.debug("speech preempt unload failed: %s", exc)
+            LOG.debug("speech preempt pause failed: %s", exc)
             return False
+        if not (200 <= r.status_code < 300):
+            LOG.debug("speech preempt pause answered %s", r.status_code)
+            return False
+        # Resume even if this handler is cancelled while the call unwinds.
+        resume = asyncio.create_task(self._resume_models(base))
+        try:
+            ok = await asyncio.shield(resume)
+        except asyncio.CancelledError:
+            raise
+        if ok:
+            LOG.info("speech session: llama-swap paused/resumed to preempt background work")
+        else:
+            LOG.warning("speech preempt: llama-swap was paused but resume failed")
+        return ok
+
+    async def _resume_models(self, base: str) -> bool:
+        for attempt in range(3):
+            try:
+                rr = await self._client.post(base + "/api/models/resume", timeout=5.0)
+                if 200 <= rr.status_code < 300:
+                    return True
+                LOG.debug("speech preempt resume answered %s", rr.status_code)
+            except Exception as exc:  # noqa: BLE001 - fail-open
+                LOG.debug("speech preempt resume failed: %s", exc)
+            if attempt < 2:
+                await asyncio.sleep(0.2)
+        return False
 
     async def _speech_already_up(self) -> bool:
         """True when the speech server was started and still accepts connections."""
