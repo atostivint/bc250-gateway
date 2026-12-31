@@ -64,6 +64,40 @@ class SpeechMixin:
             or getattr(self, "pending_speech_sessions", 0)
         )
 
+    async def preempt_background_for_speech(self) -> bool:
+        """Unload llama-swap models held by low-priority work for a call.
+
+        llama-swap's POST /api/models/unload stops the resident llama-server at
+        once (its in-flight low generations end with HTTP 503 "server is
+        shutting down"), so the call does not wait up to ~260 s for a
+        background generation before its TTS model can take the card. Skipped
+        while any high-priority request is running or waiting: a live call
+        preempts background work, never an interactive request. Fail-open: a
+        refused or failed unload falls back to the normal swap wait.
+        """
+        sched = getattr(self, "sched", None)
+        if sched is None or not getattr(sched, "enabled", False):
+            return False
+        try:
+            snap = sched.snapshot()
+            if snap.get("running_high") or snap.get("waiting_high"):
+                return False
+        except Exception:  # noqa: BLE001 - fail-open
+            return False
+        base = str(getattr(getattr(self, "cfg", None), "backend_url", "") or "").rstrip("/")
+        if not base:
+            return False
+        try:
+            r = await self._client.post(base + "/api/models/unload", timeout=5.0)
+            if 200 <= r.status_code < 300:
+                LOG.info("speech session: llama-swap models unloaded for the call")
+                return True
+            LOG.debug("speech preempt unload answered %s", r.status_code)
+            return False
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            LOG.debug("speech preempt unload failed: %s", exc)
+            return False
+
     async def _speech_already_up(self) -> bool:
         """True when the speech server was started and still accepts connections."""
         return self.speech_running and await _speech_port_open(self.cfg.speech_url)
@@ -284,6 +318,7 @@ def install_realtime(app: FastAPI, gw: Gateway,
             warmup = getattr(gw, "warmup", None)
             if warmup is not None:
                 warmup.on_request(None, "high")
+            await gw.preempt_background_for_speech()
             await gw.ensure_speech_started()
             gw.note_request("high")
             if not await _wait_for_speech(gw, cfg.speech_url, SPEECH_READY_TIMEOUT_S):
@@ -604,6 +639,8 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
         warmup = getattr(gw, "warmup", None)
         if warmup is not None:
             warmup.on_request(None, "high")
+
+        await gw.preempt_background_for_speech()
 
         # Never start an LFM3 session over an idle Conduit speech server;
         # stop_speech_if_running refuses while a phone call is active.

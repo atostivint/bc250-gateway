@@ -138,3 +138,53 @@ async def test_pending_speech_session_cannot_be_stopped(tmp_path):
         assert calls == [["stop"]]
     finally:
         await gw._client.aclose()
+
+
+async def test_preempt_unloads_background_unless_high_priority_waits(tmp_path):
+    gw = gwmod.Gateway(gwmod.Config(
+        backend_slots=1, low_slots=1, backend_url="http://llama-swap.test/",
+    ))
+    original = gw._client
+    calls: list[str] = []
+
+    class FakeResp:
+        status_code = 200
+
+    class FakeClient:
+        async def post(self, url, timeout=5.0):
+            calls.append(url)
+            return FakeResp()
+
+    gw._client = FakeClient()  # type: ignore[assignment]
+    try:
+        assert await gw.preempt_background_for_speech() is True
+        assert calls == ["http://llama-swap.test/api/models/unload"]
+
+        held = await gw.sched.acquire("high")
+        try:
+            assert await gw.preempt_background_for_speech() is False
+            assert len(calls) == 1
+        finally:
+            held.release()
+
+        assert await gw.preempt_background_for_speech() is True
+        assert len(calls) == 2
+    finally:
+        await original.aclose()
+
+
+async def test_preempt_fails_open_when_unload_errors(tmp_path):
+    gw = gwmod.Gateway(gwmod.Config(
+        backend_slots=1, low_slots=1, backend_url="http://llama-swap.test",
+    ))
+    original = gw._client
+
+    class BrokenClient:
+        async def post(self, url, timeout=5.0):
+            raise RuntimeError("connection refused")
+
+    gw._client = BrokenClient()  # type: ignore[assignment]
+    try:
+        assert await gw.preempt_background_for_speech() is False
+    finally:
+        await original.aclose()

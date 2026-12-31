@@ -204,12 +204,12 @@ marked `priority = "low"` also has to pass the schedule:
 5. **Live speech always wins.** From the moment a Realtime session
    (`/v1/realtime` or `/v1/realtime-lfm3`) is accepted — cold start, speech
    server warmup and the call itself — low-priority work is refused with
-   reason `speech` and parked low tickets stay queued. Without this, an
-   opportunistic request for a chat model switches llama-swap's exclusive
-   group back to the chat pack, evicts the speech server's TTS model and the
-   call's TTS warmup times out (the BC-250 symptom: the speech server never
-   listens, restarts, and the phone call stays silent). Low work resumes as
-   soon as the last session ends.
+   reason `speech` and parked low tickets stay queued. When the card is
+   already awake, the gateway also asks llama-swap `POST /api/models/unload`
+   (unless a high-priority request is running or waiting) so a background
+   generation sitting in the chat pack ends at once (HTTP 503) instead of
+   delaying the call's audio group by up to ~260 s. Low work resumes as soon
+   as the last session ends.
 
 A deferred request is answered at once, without waking anything and without
 parking in the queue:
