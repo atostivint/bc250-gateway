@@ -172,6 +172,13 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # warmup only starts when none of them targets another model.
         self.active_models: dict[str | None, int] = {}
         self.active_speech_sessions = 0
+        # Realtime sessions (speech bridge or LFM3) from their first await to
+        # their last: they reserve the audio group while a low-priority batch
+        # would otherwise switch llama-swap back to the chat pack.
+        self.speech_holds = 0
+        # Speech-server bridges still waiting for the server to listen; the
+        # speech server must never be stopped or reaped while one is pending.
+        self.pending_speech_sessions = 0
         self.speech_running = False
         self.last_speech_activity = 0.0
         self.last_wake_at = 0.0
@@ -206,6 +213,10 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # affinity_max_skips and model_slots are read there, and a scheduler built
         # without them silently ignores the whole model-aware admission.
         self.sched = Scheduler.from_config(cfg)
+        # The queue must not hand a low slot to background work while a
+        # Realtime speech session is pending or active (same rule as
+        # check_low_admission, for tickets parked before the call arrived).
+        self.sched.low_hold = self.speech_holds_card
         # Auto slot-cache (opt-in, [slot_cache]) : save/restore des prefixes
         # systeme + tools a travers les swaps llama-swap. Desactive par defaut.
         self.slot_cache = SlotCacheManager(cfg)

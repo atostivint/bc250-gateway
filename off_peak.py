@@ -11,6 +11,11 @@ from config import is_in_time_windows, seconds_until_next_window
 
 LOG = logging.getLogger("bc250-gateway")
 
+# A low-priority request refused because a Realtime speech session holds the
+# card: hint for the client's next try (Hindsight ignores it and retries often,
+# the refusal is what matters).
+SPEECH_DEFER_RETRY_S = 30
+
 
 class OffPeakMixin:
     """Decides when low-priority work is allowed; owns the batch windows."""
@@ -156,6 +161,10 @@ class OffPeakMixin:
         self.maybe_expire_maintenance(now_mono)
         if self.maintenance.enabled:
             return False, self.maintenance.remaining_s(now_mono), "maintenance"
+        # A live or starting Realtime speech session owns the audio group:
+        # background work must not switch llama-swap back to the chat pack.
+        if self.speech_holds_card():
+            return False, SPEECH_DEFER_RETRY_S, "speech"
         if self.state == "ready" and self.cfg.low_allow_when_awake:
             return True, 0, "opportunistic"
 

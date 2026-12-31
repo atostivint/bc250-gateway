@@ -201,6 +201,15 @@ marked `priority = "low"` also has to pass the schedule:
    `low_batch_window_s` every `low_batch_interval_s`, starting
    `low_batch_delay_s` after off-peak began. With `low_batch_interval_s = 0`
    there is a single window per off-peak period.
+5. **Live speech always wins.** From the moment a Realtime session
+   (`/v1/realtime` or `/v1/realtime-lfm3`) is accepted — cold start, speech
+   server warmup and the call itself — low-priority work is refused with
+   reason `speech` and parked low tickets stay queued. Without this, an
+   opportunistic request for a chat model switches llama-swap's exclusive
+   group back to the chat pack, evicts the speech server's TTS model and the
+   call's TTS warmup times out (the BC-250 symptom: the speech server never
+   listens, restarts, and the phone call stays silent). Low work resumes as
+   soon as the last session ends.
 
 A deferred request is answered at once, without waking anything and without
 parking in the queue:
@@ -215,7 +224,11 @@ with `Retry-After: 41` and `X-BC250-State`. `/metrics` exposes
 `POST /admin/off-peak {"active": true | false | null}` overrides the decision
 (`null` returns to the schedule) and `POST /admin/low-batch/open
 {"duration_s": 1800}` opens a batch slot now, returning the seconds it stays
-open.
+open. A Realtime speech session refuses low work the same way with
+`"reason": "speech"` (fixed `Retry-After: 30`, not part of the off-peak
+schedule); `/admin/status` shows `speech_holds` and
+`pending_speech_sessions`, and `/metrics` exposes
+`bc250_gateway_speech_holds` and `bc250_gateway_pending_speech_sessions`.
 
 ### Maintenance mode
 

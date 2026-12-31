@@ -46,6 +46,8 @@ async def status_payload(gw: Gateway) -> dict[str, Any]:
         "maintenance": gw.maintenance.status(),
         "active_requests": gw.active_requests,
         "active_speech_sessions": gw.active_speech_sessions,
+        "pending_speech_sessions": gw.pending_speech_sessions,
+        "speech_holds": gw.speech_holds,
         # Who calls: the ring buffer and the last caller are what the Home
         # Assistant rest: sensor shows, and what explains a node that never
         # sleeps. active_calls is the in-flight count, same as active_requests.

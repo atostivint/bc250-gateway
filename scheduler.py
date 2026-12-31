@@ -159,6 +159,10 @@ class Scheduler:
                 self._group_of[name] = index
         self.waiting: dict[str, _WaitQueue] = {p: _WaitQueue() for p in PRIORITIES}
         self.running: dict[str, int] = {"high": 0, "low": 0}
+        # Optional predicate: while it answers True, low-priority tickets are
+        # not admitted (a Realtime speech session is using the card). Parked
+        # low tickets stay queued; `dispatch()` picks them up once it clears.
+        self.low_hold: Callable[[], bool] | None = None
         self._lock = asyncio.Lock()
         self._clock = clock or time.monotonic
         # Per class, the parked tickets of one model, so picking an affine ticket
@@ -337,6 +341,12 @@ class Scheduler:
         if self.running["high"] + self.running["low"] >= self.slot_limit:
             return False
         if priority == "low":
+            if self.low_hold is not None:
+                try:
+                    if self.low_hold():
+                        return False
+                except Exception:  # noqa: BLE001 - fail closed for background work
+                    return False
             return not self.waiting["high"] and self.running["low"] < self.low_slots
         return True
 

@@ -50,6 +50,20 @@ async def _maintenance_closes(gw: Any, websocket: WebSocket) -> bool:
 class SpeechMixin:
     """Starts and stops the speech backend on demand."""
 
+    def speech_holds_card(self) -> bool:
+        """True while a Realtime speech session is starting or active.
+
+        Low-priority background work is refused and parked in that window: on
+        the BC-250 the speech server's TTS model lives in llama-swap's `audio`
+        group, and one opportunistic chat request would swap it back out to the
+        `pack` group, starving or timing out the call's TTS warmup.
+        """
+        return bool(
+            getattr(self, "speech_holds", 0)
+            or getattr(self, "active_speech_sessions", 0)
+            or getattr(self, "pending_speech_sessions", 0)
+        )
+
     async def _speech_already_up(self) -> bool:
         """True when the speech server was started and still accepts connections."""
         return self.speech_running and await _speech_port_open(self.cfg.speech_url)
@@ -77,13 +91,16 @@ class SpeechMixin:
 
     async def stop_speech_if_running(self, reason: str) -> bool:
         """Stop the remote speech-to-speech service if idle and no session is active."""
-        if not self.cfg.speech_stop_command or self.active_speech_sessions > 0:
+        if (not self.cfg.speech_stop_command
+                or self.active_speech_sessions > 0
+                or getattr(self, "pending_speech_sessions", 0) > 0):
             return False
         # Nothing to stop: never spawn the stop command just to no-op.
         if not self.speech_running:
             return False
         async with self._speech_lock:
-            if not self.speech_running or self.active_speech_sessions > 0:
+            if (not self.speech_running or self.active_speech_sessions > 0
+                    or getattr(self, "pending_speech_sessions", 0) > 0):
                 return False
             try:
                 await self._run(self.cfg.speech_stop_command, self.cfg.speech_command_timeout)
@@ -126,6 +143,13 @@ SPEECH_POLL_S = 0.25
 SPEECH_BACKOFF_AFTER_S = 10.0
 SPEECH_BACKOFF_STEP_S = 10.0
 SPEECH_POLL_MAX_S = 1.0
+
+# How long the bridge waits for the speech server to listen. A call that
+# arrives while the card is awake may sit behind in-flight low-priority
+# generations (measured up to ~260 s) before llama-swap can swap to the audio
+# group; the speech server's own TTS warmup allows 300 s, so the bridge must
+# not give up at 180 s and drop a call that is about to come up.
+SPEECH_READY_TIMEOUT_S = 300.0
 
 
 def _speech_poll_delay(elapsed_s: float) -> float:
@@ -234,6 +258,11 @@ def install_realtime(app: FastAPI, gw: Gateway,
 
         gw.note_request("high")
         gw.active_requests += 1
+        # From here on the card belongs to the call: low-priority work is
+        # refused or parked so it cannot switch llama-swap away from the
+        # audio group the speech server needs (TTS warmup included).
+        gw.speech_holds += 1
+        gw.pending_speech_sessions += 1
         speech_session = False
         try:
             # Accept before the cold start: Conduit's relay gives up when the
@@ -257,12 +286,13 @@ def install_realtime(app: FastAPI, gw: Gateway,
                 warmup.on_request(None, "high")
             await gw.ensure_speech_started()
             gw.note_request("high")
-            if not await _wait_for_speech(gw, cfg.speech_url, 180.0):
+            if not await _wait_for_speech(gw, cfg.speech_url, SPEECH_READY_TIMEOUT_S):
                 await websocket.close(code=1013, reason="speech backend not ready")
                 return
 
             gw.note_request("high")
             gw.last_speech_activity = time.monotonic()
+            gw.pending_speech_sessions = max(0, gw.pending_speech_sessions - 1)
             gw.active_speech_sessions += 1
             speech_session = True
             url = f"{cfg.speech_url}/v1/realtime"
@@ -281,6 +311,12 @@ def install_realtime(app: FastAPI, gw: Gateway,
         finally:
             if speech_session:
                 gw.active_speech_sessions = max(0, gw.active_speech_sessions - 1)
+            else:
+                gw.pending_speech_sessions = max(0, gw.pending_speech_sessions - 1)
+            gw.speech_holds = max(0, gw.speech_holds - 1)
+            sched = getattr(gw, "sched", None)
+            if sched is not None:
+                sched.dispatch()
             now = time.monotonic()
             gw.last_real_request = now
             gw.last_high_request = now
@@ -548,6 +584,9 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
 
     gw.note_request("high")
     gw.active_requests += 1
+    # Same reservation as the speech bridge: an LFM3 Realtime call lives in
+    # llama-swap's audio group and must not be evicted by background chat work.
+    gw.speech_holds += 1
     try:
         # Accept immediately, as on the speech bridge: a cold start must not
         # hold the WebSocket handshake past the client's connect timeout.
@@ -585,6 +624,10 @@ async def _serve_lfm3_realtime(gw: Gateway, websocket: WebSocket) -> None:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1011, reason="lfm3 realtime backend error")
     finally:
+        gw.speech_holds = max(0, gw.speech_holds - 1)
+        sched = getattr(gw, "sched", None)
+        if sched is not None:
+            sched.dispatch()
         now = time.monotonic()
         gw.last_real_request = now
         gw.last_high_request = now
