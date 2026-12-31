@@ -167,8 +167,14 @@ async def test_preempt_unloads_background_unless_high_priority_waits(tmp_path):
         finally:
             held.release()
 
+        gw.last_speech_preempt_at = 0.0
         assert await gw.preempt_background_for_speech() is True
         assert len(calls) == 2
+
+        gw.speech_holds = 2
+        gw.last_speech_preempt_at = 0.0
+        assert await gw.preempt_background_for_speech() is False
+        gw.speech_holds = 0
     finally:
         await original.aclose()
 

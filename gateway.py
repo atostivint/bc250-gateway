@@ -179,6 +179,7 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # Speech-server bridges still waiting for the server to listen; the
         # speech server must never be stopped or reaped while one is pending.
         self.pending_speech_sessions = 0
+        self.last_speech_preempt_at = 0.0
         self.speech_running = False
         self.last_speech_activity = 0.0
         self.last_wake_at = 0.0

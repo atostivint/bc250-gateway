@@ -78,6 +78,17 @@ class SpeechMixin:
         sched = getattr(self, "sched", None)
         if sched is None or not getattr(sched, "enabled", False):
             return False
+        # One call attempt is enough: the phone/plugin retries WebSocket
+        # connections every second or two while the speech server starts, and
+        # unloading llama-swap on each retry kills the TTS warmup that is still
+        # loading (500 from llama-swap), crash-looping the speech server.
+        if getattr(self, "speech_holds", 0) > 1 or getattr(self, "active_speech_sessions", 0) > 0:
+            return False
+        if time.monotonic() - getattr(self, "last_speech_preempt_at", 0.0) < 10.0:
+            return False
+        if getattr(self, "speech_running", False) and not await self._speech_already_up():
+            LOG.debug("speech preempt skipped: speech server is still starting")
+            return False
         try:
             snap = sched.snapshot()
             if snap.get("running_high") or snap.get("waiting_high"):
@@ -87,6 +98,7 @@ class SpeechMixin:
         base = str(getattr(getattr(self, "cfg", None), "backend_url", "") or "").rstrip("/")
         if not base:
             return False
+        self.last_speech_preempt_at = time.monotonic()
         try:
             r = await self._client.post(base + "/api/models/unload", timeout=5.0)
             if 200 <= r.status_code < 300:
