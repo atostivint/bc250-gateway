@@ -158,18 +158,17 @@ async def test_preempt_unloads_background_unless_high_priority_waits(tmp_path):
     gw._client = FakeClient()  # type: ignore[assignment]
     try:
         assert await gw.preempt_background_for_speech() is True
-        assert calls == ["http://llama-swap.test/api/models/pause",
-                         "http://llama-swap.test/api/models/resume"]
+        assert calls == ["http://llama-swap.test/api/models/unload"]
 
         held = await gw.sched.acquire("high")
         try:
             assert await gw.preempt_background_for_speech() is False
-            assert len(calls) == 2
+            assert len(calls) == 1
         finally:
             held.release()
 
         assert await gw.preempt_background_for_speech() is True
-        assert len(calls) == 4
+        assert len(calls) == 2
     finally:
         await original.aclose()
 

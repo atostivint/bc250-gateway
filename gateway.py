@@ -427,16 +427,6 @@ def main() -> int:
             gw.state = "ready"
             gw.ready_since = time.monotonic()
             gw.last_real_request = gw.ready_since
-            # Un pause de préemption laissé par un crash du gateway pendant la
-            # fenêtre pause/resume bloquerait toute l'inférence de la carte :
-            # on le lève au démarrage (idempotent, sans effet si non pausé).
-            try:
-                r = await gw._client.post(cfg.backend_url.rstrip("/") + "/api/models/resume",
-                                          timeout=3.0)
-                if r.status_code < 300:
-                    LOG.debug("llama-swap resume checked at startup (%s)", r.status_code)
-            except Exception as exc:  # noqa: BLE001 - startup must not fail on it
-                LOG.debug("llama-swap startup resume ignored: %s", exc)
             LOG.info("backend already up at start")
 
     @app.on_event("shutdown")
