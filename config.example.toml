@@ -280,3 +280,16 @@ cycle_delay = 8.0
 
 [keepawake]
 flag_file = "/var/lib/bc250-gateway/keep-awake"
+
+# Journal d'audit persistant des evenements admin/prise (#456) :
+# maintenance_on/off/expiree, wake, plug_on/off en JSONL (UTC, acteur
+# masque, motif, TTL, resultat), lu via GET /admin/events. path vide =
+# maintenance-audit.jsonl a cote de models_cache ; l'environnement
+# BC250_GATEWAY_AUDIT_LOG prime sur path. Rotation par octets et par
+# lignes ; backups archives conservees (defaut 2 : .1 est la plus recente).
+[audit]
+enabled = true
+# path = "/var/lib/bc250-gateway/maintenance-audit.jsonl"
+# max_bytes = 1000000
+# max_lines = 10000
+# backups = 2

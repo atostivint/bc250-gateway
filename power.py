@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import audit_log
 from telemetry import observe_wake_duration
 
 if TYPE_CHECKING:
@@ -126,18 +127,43 @@ class PowerMixin:
             self._keep_awake_file_cache = (None, False, 0.0)
         return True
 
+    def _audit(self, event: str, **kwargs: Any) -> None:
+        """Best-effort audit record (#456): never raises, never blocks a caller.
+
+        AuditLog.record already swallows its own failures; the getattr guard
+        keeps PowerMixin usable on bare test doubles built without __init__.
+        """
+        log = getattr(self, "audit_log", None)
+        if log is None:
+            return
+        try:
+            log.record(event, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - audit never fails the caller
+            LOG.debug("audit record %s dropped: %s", event, exc)
+
+    def _maintenance_span_s(self) -> float | None:
+        m = self.maintenance
+        if m.enabled_at is None or m.expires_at is None:
+            return None
+        return m.expires_at - m.enabled_at
+
     def maybe_expire_maintenance(self, now_mono: float | None = None) -> bool:
         """Expire from the monitor loop, or lazily when a reader notices."""
         if not self.maintenance.due(now_mono):
             return False
         saved = self.maintenance.saved_keep_awake
+        reason = self.maintenance.reason
+        ttl_s = self._maintenance_span_s()
         self.maintenance.disable()
         if saved is not None:
             self.set_keep_awake(saved)
         LOG.info("maintenance expired (ttl); keep-awake restored to %s", saved)
+        self._audit("maintenance_expired", reason=reason, ttl_seconds=ttl_s,
+                    result="expired")
         return True
 
-    def enable_maintenance(self, reason: str, ttl_s: float) -> None:
+    def enable_maintenance(self, reason: str, ttl_s: float, *,
+                           actor: str = "system") -> None:
         if not self.maintenance.enabled:
             self.maintenance.saved_keep_awake = self.keep_awake()
         self.maintenance.enable(reason, ttl_s)
@@ -148,15 +174,23 @@ class PowerMixin:
         if warmup is not None:
             warmup.cancel("maintenance")
         LOG.info("maintenance enabled: %r, ttl=%ss", reason, ttl_s)
+        self._audit("maintenance_on", actor=actor, reason=reason,
+                    ttl_seconds=ttl_s, result="ok")
 
-    def disable_maintenance(self) -> None:
+    def disable_maintenance(self, *, actor: str = "system",
+                            reason: str = "") -> None:
         if not self.maintenance.enabled:
             return
         saved = self.maintenance.saved_keep_awake
+        previous_reason = self.maintenance.reason
+        ttl_s = self._maintenance_span_s()
         self.maintenance.disable()
         if saved is not None:
             self.set_keep_awake(saved)
         LOG.info("maintenance released; keep-awake restored to %s", saved)
+        self._audit("maintenance_off", actor=actor,
+                    reason=reason or previous_reason, ttl_seconds=ttl_s,
+                    result="ok")
 
 
     async def _run(self, argv: list[str], timeout: float) -> int:
@@ -227,6 +261,7 @@ class PowerMixin:
         must never warm a model at all (Realtime/speech sessions): it is
         recorded as skipped without creating a task.
         """
+        audit_actor = audit_log.current_actor()
         if self.state == "ready":
             return True
         async with self._lock:
@@ -262,6 +297,11 @@ class PowerMixin:
                         LOG.warning("warmup start failed: %s", exc)
             else:
                 self.state = "asleep"
+            # One wake record per actual wake sequence (#456): the early
+            # returns above (already ready) are no-ops and stay unaudited,
+            # so inference traffic on an awake node never floods the journal.
+            self._audit("wake", actor=audit_actor,
+                        result="ok" if ok else "failed", model=model)
             return ok
 
     async def _wake_sequence(self) -> bool:
@@ -272,15 +312,15 @@ class PowerMixin:
         if self.consecutive_wake_failures >= 1:
             LOG.warning("previous wake failed (%d): cycling plug immediately",
                         self.consecutive_wake_failures)
-            await self._power_off_plug()
+            await self._power_off_plug(reason="wake_cycle")
             await asyncio.sleep(self.cfg.cycle_delay)
-            if not await self._power_on():
+            if not await self._power_on(reason="wake_cycle"):
                 return False
             ok = await self._poll_until_healthy(time.monotonic() + self.cfg.wake_timeout)
             self.consecutive_wake_failures = 0 if ok else self.consecutive_wake_failures + 1
             return ok
 
-        if not await self._power_on():
+        if not await self._power_on(reason="wake"):
             return False
         if await self._poll_until_healthy(time.monotonic() + self.cfg.wake_timeout):
             self.consecutive_wake_failures = 0
@@ -296,17 +336,19 @@ class PowerMixin:
 
         LOG.warning("no /health after %.0fs over %d consecutive wakes: cycling plug",
                     self.cfg.wake_timeout, self.consecutive_wake_failures)
-        await self._power_off_plug()
+        await self._power_off_plug(reason="wake_cycle")
         await asyncio.sleep(self.cfg.cycle_delay)
-        if not await self._power_on():
+        if not await self._power_on(reason="wake_cycle"):
             return False
         ok = await self._poll_until_healthy(time.monotonic() + self.cfg.wake_timeout)
         if ok:
             self.consecutive_wake_failures = 0
         return ok
 
-    async def _power_on(self) -> bool:
+    async def _power_on(self, reason: str = "wake") -> bool:
         if not self.cfg.wake_command:
+            self._audit("plug_on", reason=reason, result="failed",
+                        detail="wake command not configured")
             raise PowerError("wake.command is not configured")
         if self.last_plug_off_at:
             remaining = self.cfg.cycle_delay - (time.monotonic() - self.last_plug_off_at)
@@ -316,19 +358,27 @@ class PowerMixin:
                 await asyncio.sleep(remaining)
         try:
             await self._run(self.cfg.wake_command, self.cfg.wake_command_timeout)
-            return True
         except PowerError as exc:
             LOG.error("wake command failed: %s", exc)
+            self._audit("plug_on", reason=reason, result="failed",
+                        detail=str(exc)[:300])
             return False
+        self._audit("plug_on", reason=reason, result="ok")
+        return True
 
-    async def _power_off_plug(self) -> None:
+    async def _power_off_plug(self, reason: str = "sleep") -> None:
+        # No plug_off_command configured: no plug action happens, so no
+        # record either (#456) - the journal traces cuts, not intentions.
         if self.cfg.plug_off_command:
             try:
                 await self._run(self.cfg.plug_off_command, self.cfg.wake_command_timeout)
             except PowerError as exc:
                 LOG.error("plug-off failed: %s", exc)
+                self._audit("plug_off", reason=reason, result="failed",
+                            detail=str(exc)[:300])
                 raise
             self.last_plug_off_at = time.monotonic()
+            self._audit("plug_off", reason=reason, result="ok")
 
 
     # -- sleep -------------------------------------------------------------- #
@@ -482,7 +532,7 @@ class PowerMixin:
             if not await self._may_cut_plug(started):
                 LOG.info("request claimed the node before plug-off; NOT cutting the plug")
                 return False
-            await self._power_off_plug()
+            await self._power_off_plug(reason="sleep")
             if await self._end_sleep(started, "asleep", refresh_ready=False):
                 self.sleeps += 1
                 self.speech_running = False

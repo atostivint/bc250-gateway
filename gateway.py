@@ -35,6 +35,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from admin import install_admin, status_payload
+from audit_log import AuditLog, resolve_audit_path
 from auth import auth_required, known_clients, low_wake_refusal, resolve_client
 from batch_api import BatchManager
 from batch_api import install as install_batch_api
@@ -111,6 +112,7 @@ __all__ = [
     "UPSTREAM_KEEPALIVE_CONNECTIONS",
     "UPSTREAM_KEEPALIVE_EXPIRY_S",
     "UPSTREAM_MAX_CONNECTIONS",
+    "AuditLog",
     "Client",
     "Config",
     "Gateway",
@@ -208,6 +210,17 @@ class Gateway(ModelsCacheMixin, OffPeakMixin, PowerMixin, SpeechMixin):
         # here is the keep-awake value active before maintenance began.
         self.maintenance = MaintenanceState()
         self.maintenance_deferred_rejects = 0
+        # Journal d'audit persistant (#456, voir audit_log.py). Les secrets
+        # configures sont transmis pour etre expurges de tout champ libre;
+        # l'acteur journalise reste un nom d'affichage, jamais une cle.
+        self.audit_log = AuditLog(
+            resolve_audit_path(cfg),
+            enabled=bool(getattr(cfg, "audit_enabled", True)),
+            max_bytes=getattr(cfg, "audit_log_max_bytes", 1_000_000),
+            max_lines=getattr(cfg, "audit_log_max_lines", 10_000),
+            backups=getattr(cfg, "audit_log_backups", 2),
+            secrets=[cfg.api_key, *[c.key for c in cfg.clients]],
+        )
         self._lock = asyncio.Lock()
         self._speech_lock = asyncio.Lock()
         # from_config() rather than the bare constructor: [queue] model_affinity,

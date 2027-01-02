@@ -146,6 +146,7 @@ Everything lives in one TOML file (`BC250_GATEWAY_CONFIG`). The three commands a
 | `[queue] low_allow_when_awake` | accept `low` work immediately whenever the node is already `ready` (default `true`) |
 | `[queue] low_ha_url` / `low_ha_entity` | read the off-peak decision from a Home Assistant boolean entity (`low_ha_token_env`, default `HA_TOKEN`; cached `low_ha_cache_s`, and a failed lookup is cached for the same delay before falling back to `low_allowed_hours`) |
 | `[queue] low_batch_delay_s` / `low_batch_window_s` / `low_batch_interval_s` | open low-priority slots `delay_s` into off-peak for `window_s`, repeating every `interval_s` (`interval_s = 0` = once per period). A `window_s` longer than `interval_s` is clamped to it, since the window would never close |
+| `[audit] enabled / path / max_bytes / max_lines / backups` | persistent JSONL audit journal of maintenance/wake/plug events (#456, default on). Empty `path` = `maintenance-audit.jsonl` next to `models_cache`; `BC250_GATEWAY_AUDIT_LOG` wins over it. Rotation by bytes (default 1 MB) and lines (10000), 2 archives kept; read with `GET /admin/events` |
 | `[batch] enabled` / `state_dir` | OpenAI-compatible `POST /v1/files` + `/v1/batches` (default `false`); `state_dir` holds the uploaded files and jobs |
 | `[batch] adapter_wait_s` / `adapter_max_group` | how long the batch adapter waits to coalesce requests and how many it groups per call |
 | `[batch] adapter_timeout_s` | how long the adapter waits for the batch it queued before cancelling it and answering a `502` with a diagnostic (default `1800`) |
@@ -257,6 +258,17 @@ The state appears under `maintenance` in `GET /admin/status`; `/metrics`
 exposes `bc250_gateway_maintenance` and
 `bc250_gateway_maintenance_deferred_rejects_total`. Refusals are also counted
 in `bc250_gateway_low_deferred_rejects_total` for low-priority requests only.
+
+Every maintenance window and power action is also appended to a persistent
+JSONL audit journal (`maintenance-audit.jsonl`, `[audit]` config, default on):
+`maintenance_on`/`maintenance_off`/`maintenance_expired` carry actor, reason
+and TTL; `wake` carries result and model; `plug_on`/`plug_off` carry result
+and a reason (`wake`, `wake_cycle` or `sleep`). Timestamps are UTC and the
+actor is a masked display name — never an API key or `Authorization` value.
+Rotation bounds the file by bytes (default 1 MB) and lines (10000), keeping
+2 archives. `GET /admin/events?limit=100` returns the newest records first
+under the same authentication as `/admin/status`. See
+`docs/issue-456-maintenance-audit.md`.
 
 `active_requests` in `GET /admin/status` counts admitted work that has not
 finished yet: a non-streaming call until the upstream answers, a streamed SSE
@@ -536,6 +548,7 @@ timeout_s = 180.0
 | `GET /health` | gateway liveness (not the backend's) |
 | `GET /metrics` | Prometheus metrics (`state`, wakes, rejects, wake duration, queue, off-peak, `bc250_gateway_active_speech_sessions`, `bc250_gateway_speech_running`, UMA check) |
 | `GET /admin/status` | state, wakes, sleeps, `wake_failures`, idle time, effective timeout, queue, off-peak decision, `slot_cache`, `cascade` and `warmup` snapshots |
+| `GET /admin/events?limit=100` | newest-first audit records (`maintenance_on/off/expired`, `wake`, `plug_on`, `plug_off`) from the persistent JSONL journal; same auth gate as `/admin/status`, `limit` clamped to 1..1000 (see Audit journal) |
 | `POST /admin/wake` / `POST /admin/sleep` | manual control. `POST /admin/wake?model=<id>` also prewarms the model, in the background by default; add `wait=1` (or `{"wait": true}` in the body) to wait for it. The `prewarm` field then reads `started`, `done`, `failed`, `skipped` (already loaded) or `unknown_model` |
 | `POST /admin/keep-awake` `{"enabled": true}` | block the idle shutdown |
 | `POST /admin/maintenance` | pause all inference for a bounded window; `{"enabled": false}` releases it early (see Maintenance mode) |
