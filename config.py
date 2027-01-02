@@ -414,6 +414,17 @@ class Config:
     keepawake_file: str = "/var/lib/bc250-gateway/keep-awake"
     monitor_interval: float = 15.0
 
+    # Journal d'audit persistant des evenements admin/prise (ticket #456,
+    # voir audit_log.py) : une ligne JSON par maintenance_on/off/expiree,
+    # wake et plug_on/off dans maintenance-audit.jsonl. Vide (defaut) = a cote
+    # de models_cache ; BC250_GATEWAY_AUDIT_LOG prime sur ce chemin. Rotation
+    # par octets et par lignes, audit_log_backups archives conservees.
+    audit_enabled: bool = True
+    audit_log_path: str = ""
+    audit_log_max_bytes: int = 1_000_000
+    audit_log_max_lines: int = 10_000
+    audit_log_backups: int = 2
+
     def resolved_warmup_model(self) -> str:
         """Model warmed after a wake: `[warmup] model`, else the daily-driver pack.
 
@@ -703,6 +714,30 @@ class Config:
 
         k = raw.get("keepawake", {})
         c.keepawake_file = k.get("flag_file", c.keepawake_file)
+
+        au = raw.get("audit", {})
+        if not isinstance(au, dict):
+            LOG.warning("[audit] must be a table: ignored")
+            au = {}
+        c.audit_enabled = bool(au.get("enabled", c.audit_enabled))
+        c.audit_log_path = str(au.get("path", c.audit_log_path) or "").strip()
+        for attr, key, floor, cap in (
+                ("audit_log_max_bytes", "max_bytes", 64, None),
+                ("audit_log_max_lines", "max_lines", 1, None),
+                ("audit_log_backups", "backups", 0, 5)):
+            if key not in au:
+                continue
+            try:
+                value = int(au[key])
+            except (TypeError, ValueError):
+                LOG.warning("[audit] %s = %r is not an integer: keeping %s",
+                            key, au[key], getattr(c, attr))
+                continue
+            value = max(floor, value)
+            if cap is not None:
+                value = min(cap, value)
+            setattr(c, attr, value)
+
         c.monitor_interval = float(b.get("monitor_interval", c.monitor_interval))
         return c
 

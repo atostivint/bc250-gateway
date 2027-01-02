@@ -13,6 +13,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import telemetry
+from audit_log import (DEFAULT_EVENTS_LIMIT, actor_label, audit_actor,
+                     clamp_limit)
 from auth import known_clients
 from maintenance import DEFAULT_TTL_S, MAX_TTL_S
 from models_cache import _prewarm_model
@@ -95,6 +97,27 @@ def install_admin(app: FastAPI, gw: Gateway,
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return JSONResponse(await status_payload(gw))
 
+    @app.get("/admin/events")
+    async def admin_events(request: Request) -> JSONResponse:
+        # Same gate as /admin/status (#456): any authenticated caller;
+        # unauthenticated gets 401 before the journal is even opened.
+        if caller(request) is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        raw_limit = request.query_params.get("limit", "").strip()
+        if raw_limit == "":
+            limit = DEFAULT_EVENTS_LIMIT
+        else:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                return JSONResponse({"error": "limit must be an integer"},
+                                    status_code=400)
+            limit = clamp_limit(limit)
+        log = getattr(gw, "audit_log", None)
+        events = log.read(limit) if log is not None else []
+        return JSONResponse({"events": events, "count": len(events),
+                             "limit": limit})
+
     @app.post("/admin/wake")
     async def admin_wake(request: Request) -> JSONResponse:
         client = caller(request)
@@ -121,7 +144,8 @@ def install_admin(app: FastAPI, gw: Gateway,
         # and an already-running warmup is preempted by this explicit request.
         if model:
             gw.warmup.on_request(model, "high")
-        ok = await gw.ensure_ready(model or None)
+        with audit_actor(client):
+            ok = await gw.ensure_ready(model or None)
         resp = {**await status_payload(gw), "ok": ok}
         if model:
             if not ok:
@@ -168,7 +192,10 @@ def install_admin(app: FastAPI, gw: Gateway,
         if not isinstance(enabled, bool):
             return JSONResponse({"error": "enabled must be a boolean"}, status_code=400)
         if not enabled:
-            gw.disable_maintenance()
+            off_reason = body.get("reason")
+            gw.disable_maintenance(
+                actor=actor_label(client),
+                reason=off_reason.strip() if isinstance(off_reason, str) else "")
             return JSONResponse({**gw.maintenance.status(), "ok": True})
         reason = body.get("reason", "")
         if not isinstance(reason, str):
@@ -182,7 +209,7 @@ def install_admin(app: FastAPI, gw: Gateway,
                 {"error": f"ttl_seconds must be greater than 0 and at most {MAX_TTL_S}"},
                 status_code=400,
             )
-        gw.enable_maintenance(reason.strip(), ttl)
+        gw.enable_maintenance(reason.strip(), ttl, actor=actor_label(client))
         return JSONResponse({**gw.maintenance.status(), "ok": True})
 
     @app.post("/admin/off-peak")
@@ -256,6 +283,7 @@ def install_admin(app: FastAPI, gw: Gateway,
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         if client.priority != "high":
             return forbidden()
-        ok = await gw.sleep_backend()
+        with audit_actor(client):
+            ok = await gw.sleep_backend()
         return JSONResponse({**await status_payload(gw), "ok": ok},
                             status_code=200 if ok else 409)
